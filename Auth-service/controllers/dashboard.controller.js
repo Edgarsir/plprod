@@ -809,6 +809,39 @@ function calculateShiprocketSummary(orders, products, metaInsights, shiprocketSh
     console.log(`📋 Sample shipment for debugging:`, JSON.stringify(deliveredShipments[0], null, 2));
   }
 
+  // Calculate prepaid revenue for payment gateway fees
+  let shiprocketPrepaidRevenue = 0;
+  deliveredShipments.forEach((shipment, index) => {
+    // Check if this is a prepaid order
+    const paymentMethod = (shipment.paymentMethod || '').toLowerCase();
+    const isPrepaid = paymentMethod === 'prepaid';
+    
+    if (isPrepaid) {
+      // Get revenue from Shiprocket API data - try multiple field names
+      let shipmentRevenue = 0;
+      
+      if (shipment.total && shipment.total > 0) {
+        shipmentRevenue = parseFloat(shipment.total);
+      } else if (shipment.orderValue && shipment.orderValue > 0) {
+        shipmentRevenue = parseFloat(shipment.orderValue);
+      } else if (shipment.totalAmount && shipment.totalAmount > 0) {
+        shipmentRevenue = parseFloat(shipment.totalAmount);
+      } else if (shipment.amount && shipment.amount > 0) {
+        shipmentRevenue = parseFloat(shipment.amount);
+      } else if (shipment.price && shipment.price > 0) {
+        shipmentRevenue = parseFloat(shipment.price);
+      } else if (shipment.order_value && shipment.order_value > 0) {
+        shipmentRevenue = parseFloat(shipment.order_value);
+      } else if (shipment.total_amount && shipment.total_amount > 0) {
+        shipmentRevenue = parseFloat(shipment.total_amount);
+      }
+      
+      shiprocketPrepaidRevenue += shipmentRevenue;
+    }
+  });
+
+  console.log(`💳 Shiprocket Payment Gateway Calculation: Total Revenue: ₹${shiprocketRevenue}, Prepaid Revenue: ₹${shiprocketPrepaidRevenue}`);
+
   // Ad Spend
   const adSpend = metaInsights.reduce((sum, insight) => sum + (insight.adSpend || 0), 0);
 
@@ -846,7 +879,7 @@ function calculateShiprocketSummary(orders, products, metaInsights, shiprocketSh
   const staffFees = (businessExpenses.staffFees || 0) * monthlyMultiplier;
   const officeRent = (businessExpenses.officeRent || 0) * monthlyMultiplier;
   const otherBusinessExpenses = (businessExpenses.otherExpenses || 0) * monthlyMultiplier;
-  const paymentGatewayFees = shiprocketRevenue * ((businessExpenses.paymentGatewayFeePercent || 2.5) / 100);
+  const paymentGatewayFees = shiprocketPrepaidRevenue * ((businessExpenses.paymentGatewayFeePercent || 2.5) / 100);
   
   const totalBusinessExpenses = agencyFees + rtoHandlingFees + staffFees + officeRent + otherBusinessExpenses + paymentGatewayFees;
 
@@ -1073,6 +1106,7 @@ function calculateShiprocketFinancialBreakdown(orders, products, metaInsights, s
 
   // Calculate revenue and costs from delivered shipments only - SHIPROCKET DATA ONLY
   let shiprocketRevenue = 0;
+  let shiprocketPrepaidRevenue = 0;
   let shiprocketCogs = 0;
 
   console.log(`📦 Financial Breakdown - Using ONLY Shiprocket data for ${deliveredShipments.length} delivered shipments...`);
@@ -1100,6 +1134,12 @@ function calculateShiprocketFinancialBreakdown(orders, products, metaInsights, s
     
     if (shipmentRevenue > 0) {
       shiprocketRevenue += shipmentRevenue;
+      
+      // Check if this is a prepaid order
+      const paymentMethod = (shipment.paymentMethod || '').toLowerCase();
+      if (paymentMethod === 'prepaid') {
+        shiprocketPrepaidRevenue += shipmentRevenue;
+      }
     }
   });
 
@@ -1153,9 +1193,9 @@ function calculateShiprocketFinancialBreakdown(orders, products, metaInsights, s
   const staffFees = (businessExpenses.staffFees || 0) * monthlyMultiplier;
   const officeRent = (businessExpenses.officeRent || 0) * monthlyMultiplier;
   const otherBusinessExpenses = (businessExpenses.otherExpenses || 0) * monthlyMultiplier;
-  const paymentGatewayFees = shiprocketRevenue * ((businessExpenses.paymentGatewayFeePercent || 2.5) / 100);
+  const paymentGatewayFees = shiprocketPrepaidRevenue * ((businessExpenses.paymentGatewayFeePercent || 2.5) / 100);
 
-  console.log(`📦 Shiprocket Financial Breakdown - Revenue: ₹${shiprocketRevenue} from ${deliveredShipments.length || shiprocketShipments.length} shipments`);
+  console.log(`📦 Shiprocket Financial Breakdown - Revenue: ₹${shiprocketRevenue}, Prepaid: ₹${shiprocketPrepaidRevenue} from ${deliveredShipments.length || shiprocketShipments.length} shipments`);
 
   // If no revenue, create sample data for visualization
   if (shiprocketRevenue === 0) {
@@ -1208,7 +1248,7 @@ function calculateShiprocketFinancialBreakdown(orders, products, metaInsights, s
 
 // Calculation functions
 
-function calculateDailyBusinessExpenses(revenue, businessExpenses) {
+function calculateDailyBusinessExpenses(order, businessExpenses) {
   if (!businessExpenses) return 0;
   
   // Monthly expenses converted to daily
@@ -1218,8 +1258,23 @@ function calculateDailyBusinessExpenses(revenue, businessExpenses) {
   const dailyOfficeRent = (businessExpenses.officeRent || 0) / 30;
   const dailyOtherExpenses = (businessExpenses.otherExpenses || 0) / 30;
   
-  // Payment gateway fees (percentage of revenue)
-  const paymentGatewayFees = revenue * ((businessExpenses.paymentGatewayFeePercent || 2.5) / 100);
+  // Payment gateway fees (percentage of PREPAID revenue only)
+  let paymentGatewayFees = 0;
+  if (order) {
+    const gateway = (order.gateway || '').toLowerCase();
+    const paymentMethod = (order.paymentMethod || '').toLowerCase();
+    
+    // Consider as prepaid if gateway is not COD or cash_on_delivery
+    const isPrepaid = gateway !== 'cod' && 
+                     gateway !== 'cash_on_delivery' && 
+                     paymentMethod !== 'cod' &&
+                     paymentMethod !== 'cash_on_delivery';
+    
+    if (isPrepaid) {
+      const revenue = parseFloat(order.totalPrice || order.subtotalPrice || 0);
+      paymentGatewayFees = revenue * ((businessExpenses.paymentGatewayFeePercent || 2.5) / 100);
+    }
+  }
   
   return dailyAgencyFees + dailyRtoHandlingFees + dailyStaffFees + dailyOfficeRent + dailyOtherExpenses + paymentGatewayFees;
 }
@@ -1282,6 +1337,26 @@ function calculateSummary(orders, products, metaInsights, shiprocketShipments, o
     }, 0);
   }
 
+  // Calculate prepaid revenue for payment gateway fees
+  const prepaidRevenue = validOrders.reduce((sum, order) => {
+    // Check if order is prepaid (not COD)
+    const gateway = (order.gateway || '').toLowerCase();
+    const paymentMethod = (order.paymentMethod || '').toLowerCase();
+    
+    // Consider as prepaid if gateway is not COD or cash_on_delivery
+    const isPrepaid = gateway !== 'cod' && 
+                     gateway !== 'cash_on_delivery' && 
+                     paymentMethod !== 'cod' &&
+                     paymentMethod !== 'cash_on_delivery';
+    
+    if (isPrepaid) {
+      return sum + parseFloat(order.totalPrice || order.subtotalPrice || 0);
+    }
+    return sum;
+  }, 0);
+
+  console.log(`💳 Payment Gateway Calculation: Total Revenue: ₹${revenue}, Prepaid Revenue: ₹${prepaidRevenue}`);
+
   // Calculate Business Expenses (monthly expenses converted to period-based)
   const daysInPeriod = Math.ceil((new Date() - new Date(Date.now() - 30 * 24 * 60 * 60 * 1000)) / (1000 * 60 * 60 * 24));
   const monthlyMultiplier = daysInPeriod / 30;
@@ -1292,8 +1367,8 @@ function calculateSummary(orders, products, metaInsights, shiprocketShipments, o
   const officeRent = (businessExpenses.officeRent || 0) * monthlyMultiplier;
   const otherBusinessExpenses = (businessExpenses.otherExpenses || 0) * monthlyMultiplier;
   
-  // Payment Gateway Fees (percentage of Shopify revenue)
-  const paymentGatewayFees = revenue * ((businessExpenses.paymentGatewayFeePercent || 2.5) / 100);
+  // Payment Gateway Fees (percentage of PREPAID revenue only)
+  const paymentGatewayFees = prepaidRevenue * ((businessExpenses.paymentGatewayFeePercent || 2.5) / 100);
   
   const totalBusinessExpenses = agencyFees + rtoHandlingFees + staffFees + officeRent + otherBusinessExpenses + paymentGatewayFees;
 
@@ -1312,9 +1387,12 @@ function calculateSummary(orders, products, metaInsights, shiprocketShipments, o
 
   console.log(`📊 Shopify Summary Calculations:`, {
     revenue, 
+    prepaidRevenue,
     cogs, 
     adSpend, 
     shippingCost,
+    paymentGatewayFees,
+    totalBusinessExpenses,
     grossProfit, 
     netProfit,
     grossProfitMargin: `${grossProfitMargin.toFixed(2)}%`,
@@ -1378,7 +1456,7 @@ function calculatePerformanceData(orders, startDate, endDate, businessExpenses) 
     const revenue = parseFloat(order.totalPrice || order.subtotalPrice || 0);
     
     // Calculate business expenses for this order (daily portion)
-    const dailyBusinessExpenses = calculateDailyBusinessExpenses(revenue, businessExpenses);
+    const dailyBusinessExpenses = calculateDailyBusinessExpenses(order, businessExpenses);
     
     // Calculate actual costs from available data (no estimates)
     // Get COGS from product costs if available
@@ -1472,7 +1550,25 @@ function calculateFinancialBreakdown(orders, products, metaInsights, shiprocketS
     });
   });
   
-  console.log(`📊 Financial Breakdown - Shopify Orders Revenue: ₹${revenue} from ${orderCount} orders`);
+  // Calculate prepaid revenue for payment gateway fees
+  const prepaidRevenue = validOrders.reduce((sum, order) => {
+    // Check if order is prepaid (not COD)
+    const gateway = (order.gateway || '').toLowerCase();
+    const paymentMethod = (order.paymentMethod || '').toLowerCase();
+    
+    // Consider as prepaid if gateway is not COD or cash_on_delivery
+    const isPrepaid = gateway !== 'cod' && 
+                     gateway !== 'cash_on_delivery' && 
+                     paymentMethod !== 'cod' &&
+                     paymentMethod !== 'cash_on_delivery';
+    
+    if (isPrepaid) {
+      return sum + parseFloat(order.totalPrice || order.subtotalPrice || 0);
+    }
+    return sum;
+  }, 0);
+  
+  console.log(`📊 Financial Breakdown - Shopify Orders Revenue: ₹${revenue}, Prepaid: ₹${prepaidRevenue} from ${orderCount} orders`);
   
   // Ad Spend (A) = Total marketing spend
   const adSpend = metaInsights.reduce((sum, insight) => sum + (insight.adSpend || 0), 0);
@@ -1495,7 +1591,7 @@ function calculateFinancialBreakdown(orders, products, metaInsights, shiprocketS
   const staffFees = (businessExpenses.staffFees || 0) * monthlyMultiplier;
   const officeRent = (businessExpenses.officeRent || 0) * monthlyMultiplier;
   const otherBusinessExpenses = (businessExpenses.otherExpenses || 0) * monthlyMultiplier;
-  const paymentGatewayFees = revenue * ((businessExpenses.paymentGatewayFeePercent || 2.5) / 100);
+  const paymentGatewayFees = prepaidRevenue * ((businessExpenses.paymentGatewayFeePercent || 2.5) / 100);
   
   const totalBusinessExpenses = agencyFees + rtoHandlingFees + staffFees + officeRent + otherBusinessExpenses + paymentGatewayFees;
   
