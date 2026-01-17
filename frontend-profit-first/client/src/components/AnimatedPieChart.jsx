@@ -20,26 +20,67 @@ const createPath = (centerX, centerY, radius, innerRadius, startAngle, endAngle,
   return `M ${x1} ${y1} A ${actualRadius} ${actualRadius} 0 ${largeArc} 1 ${x2} ${y2} L ${x3} ${y3} A ${actualInnerRadius} ${actualInnerRadius} 0 ${largeArc} 0 ${x4} ${y4} Z`;
 };
 
-const getLabelPosition = (centerX, centerY, angle, radius) => {
+const getLabelPosition = (centerX, centerY, angle, radius, allSegments, currentIndex, segmentName) => {
   const radian = (angle * Math.PI) / 180;
-  const x = centerX + radius * Math.cos(radian);
-  const y = centerY + radius * Math.sin(radian);
+  let x = centerX + radius * Math.cos(radian);
+  let y = centerY + radius * Math.sin(radian);
+  
+  // Special positioning for "Other Business Costs" - move it upward
+  if (segmentName === 'Other Business Costs' || segmentName === 'Other Business Cost') {
+    y = y - 15; // Move upward by 15 pixels
+    return { x, y };
+  }
+  
+  // Collision detection and adjustment for other segments (including Payment Gateway)
+  const minDistance = 45; // Minimum distance between labels
+  let attempts = 0;
+  const maxAttempts = 8;
+  
+  // Check for collisions with previous labels
+  while (attempts < maxAttempts) {
+    let hasCollision = false;
+    
+    for (let i = 0; i < currentIndex; i++) {
+      const otherSegment = allSegments[i];
+      if (otherSegment && otherSegment.labelPos) {
+        const distance = Math.sqrt(
+          Math.pow(x - otherSegment.labelPos.x, 2) + 
+          Math.pow(y - otherSegment.labelPos.y, 2)
+        );
+        
+        if (distance < minDistance) {
+          hasCollision = true;
+          break;
+        }
+      }
+    }
+    
+    if (!hasCollision) {
+      break;
+    }
+    
+    // Try different positioning strategies
+    attempts++;
+    const adjustmentAngle = angle + (attempts * 15) * (attempts % 2 === 0 ? 1 : -1);
+    const adjustmentRadius = radius + (attempts * 8);
+    const adjustmentRadian = (adjustmentAngle * Math.PI) / 180;
+    
+    x = centerX + adjustmentRadius * Math.cos(adjustmentRadian);
+    y = centerY + adjustmentRadius * Math.sin(adjustmentRadian);
+  }
+  
   return { x, y };
 };
 
-const getTextAnchor = (angle) => {
-  // Normalize angle to 0-360
-  const normalizedAngle = ((angle % 360) + 360) % 360;
-  // Top and bottom should be centered
-  if ((normalizedAngle > 70 && normalizedAngle < 110) || (normalizedAngle > 250 && normalizedAngle < 290)) {
-    return 'middle';
+const getTextAnchor = (angle, labelX, centerX) => {
+  // Use actual label position relative to center for better text alignment
+  if (labelX > centerX + 10) {
+    return 'start'; // Text extends to the right
+  } else if (labelX < centerX - 10) {
+    return 'end'; // Text extends to the left
+  } else {
+    return 'middle'; // Text is centered
   }
-  // Left side should be end-aligned (text extends to the left)
-  if (normalizedAngle > 110 && normalizedAngle < 250) {
-    return 'end';
-  }
-  // Right side should be start-aligned (text extends to the right)
-  return 'start';
 };
 
 const formatLargeNumber = (value) => {
@@ -66,13 +107,13 @@ export const AnimatedPieChart = ({ data, centerLabel, centerValue, size = 400 })
   const [isVisible, setIsVisible] = useState(false);
   const containerRef = useRef(null);
 
-  const padding = 60; // Add padding for labels
+  const padding = 80; // Increased padding for labels
   const svgSize = size + (padding * 2);
   const centerX = svgSize / 2;
   const centerY = svgSize / 2;
   const radius = size * 0.22;
   const innerRadius = size * 0.16;
-  const labelRadius = size * 0.34;
+  const labelRadius = size * 0.32; // Slightly reduced to keep labels closer initially
 
   // Calculate total value
   const totalValue = data.reduce((sum, item) => sum + item.value, 0);
@@ -130,6 +171,7 @@ export const AnimatedPieChart = ({ data, centerLabel, centerValue, size = 400 })
   }, [isVisible, data.length]);
 
   let currentAngle = -90;
+  const segmentData = []; // Store segment data for collision detection
 
   return (
     <div ref={containerRef} className="relative flex items-center justify-center" style={{ width: size, height: size }}>
@@ -145,16 +187,11 @@ export const AnimatedPieChart = ({ data, centerLabel, centerValue, size = 400 })
           const segmentOpacity = animationProgress >= segmentProgress ? 1 : 0;
           const isLoaded = loadedSegments[index];
 
-          // Adjust label radius for specific segments to prevent overlap
-          let adjustedLabelRadius = labelRadius;
-          // Push "Pickup Pending" and "NDR Pending" labels to different distances
-          if (segment.name === 'Pickup Pending') {
-            adjustedLabelRadius = labelRadius * 1.25;
-          } else if (segment.name === 'NDR Pending') {
-            adjustedLabelRadius = labelRadius * 1.05;
-          }
+          // Calculate label position with collision detection
+          const labelPos = getLabelPosition(centerX, centerY, midAngle, labelRadius, segmentData, index, segment.name);
           
-          const labelPos = getLabelPosition(centerX, centerY, midAngle, adjustedLabelRadius);
+          // Store segment data for collision detection
+          segmentData[index] = { labelPos, midAngle };
 
           currentAngle = endAngle + 3;
 
@@ -176,11 +213,97 @@ export const AnimatedPieChart = ({ data, centerLabel, centerValue, size = 400 })
                 onMouseLeave={() => setHoveredSegment(null)}
               />
               
+              {/* Connection line from segment to label */}
+              {(() => {
+                const segmentEdgePos = getLabelPosition(centerX, centerY, midAngle, radius + 8, [], 0, '');
+                const distance = Math.sqrt(
+                  Math.pow(labelPos.x - segmentEdgePos.x, 2) + 
+                  Math.pow(labelPos.y - segmentEdgePos.y, 2)
+                );
+                
+                // Show connection line if label is moved significantly
+                if (distance > 20) {
+                  // For Payment Gateway - use vertical line (Y-axis)
+                  if (segment.name === 'Payment Gateway' || segment.name === 'Payment Gateway Costs') {
+                    return (
+                      <g>
+                        {/* Vertical line from segment edge */}
+                        <line
+                          x1={segmentEdgePos.x}
+                          y1={segmentEdgePos.y}
+                          x2={segmentEdgePos.x}
+                          y2={labelPos.y}
+                          stroke="rgba(156, 163, 175, 0.6)"
+                          strokeWidth={1}
+                          className="transition-all duration-300"
+                          style={{ opacity: segmentOpacity }}
+                        />
+                        {/* Horizontal line to label */}
+                        <line
+                          x1={segmentEdgePos.x}
+                          y1={labelPos.y}
+                          x2={labelPos.x}
+                          y2={labelPos.y}
+                          stroke="rgba(156, 163, 175, 0.6)"
+                          strokeWidth={1}
+                          className="transition-all duration-300"
+                          style={{ opacity: segmentOpacity }}
+                        />
+                      </g>
+                    );
+                  }
+                  // For Other Business Costs - use simple straight line
+                  else if (segment.name === 'Other Business Costs' || segment.name === 'Other Business Cost') {
+                    return (
+                      <line
+                        x1={segmentEdgePos.x}
+                        y1={segmentEdgePos.y}
+                        x2={labelPos.x}
+                        y2={labelPos.y}
+                        stroke="rgba(156, 163, 175, 0.6)"
+                        strokeWidth={1}
+                        className="transition-all duration-300"
+                        style={{ opacity: segmentOpacity }}
+                      />
+                    );
+                  } else {
+                    // For other segments - use the two-segment angled lines
+                    return (
+                      <g>
+                        {/* First segment: from pie edge to midpoint */}
+                        <line
+                          x1={segmentEdgePos.x}
+                          y1={segmentEdgePos.y}
+                          x2={segmentEdgePos.x + (labelPos.x - segmentEdgePos.x) * 0.3}
+                          y2={segmentEdgePos.y + (labelPos.y - segmentEdgePos.y) * 0.3}
+                          stroke="rgba(156, 163, 175, 0.6)"
+                          strokeWidth={1}
+                          className="transition-all duration-300"
+                          style={{ opacity: segmentOpacity }}
+                        />
+                        {/* Second segment: from midpoint to label */}
+                        <line
+                          x1={segmentEdgePos.x + (labelPos.x - segmentEdgePos.x) * 0.3}
+                          y1={segmentEdgePos.y + (labelPos.y - segmentEdgePos.y) * 0.3}
+                          x2={labelPos.x}
+                          y2={labelPos.y}
+                          stroke="rgba(156, 163, 175, 0.4)"
+                          strokeWidth={1}
+                          className="transition-all duration-300"
+                          style={{ opacity: segmentOpacity }}
+                        />
+                      </g>
+                    );
+                  }
+                }
+                return null;
+              })()}
+              
               {/* Label - Name */}
               <text
                 x={labelPos.x}
                 y={labelPos.y - 8}
-                textAnchor={getTextAnchor(midAngle)}
+                textAnchor={getTextAnchor(midAngle, labelPos.x, centerX)}
                 className={`fill-gray-300 text-xs font-medium transition-all duration-300 ${
                   isHovered ? 'fill-white text-sm font-bold' : ''
                 } ${isLoaded ? 'animate-fade-up' : ''}`}
@@ -196,7 +319,7 @@ export const AnimatedPieChart = ({ data, centerLabel, centerValue, size = 400 })
               <text
                 x={labelPos.x}
                 y={labelPos.y + 8}
-                textAnchor={getTextAnchor(midAngle)}
+                textAnchor={getTextAnchor(midAngle, labelPos.x, centerX)}
                 className={`fill-gray-400 text-[10px] transition-all duration-300 ${
                   isHovered ? 'fill-gray-200 text-xs font-medium' : ''
                 } ${isLoaded ? 'animate-fade-up' : ''}`}
@@ -213,7 +336,7 @@ export const AnimatedPieChart = ({ data, centerLabel, centerValue, size = 400 })
               {isHovered && (() => {
                 // Position tooltip away from labels
                 const tooltipRadius = radius - 20;
-                const tooltipPos = getLabelPosition(centerX, centerY, midAngle, tooltipRadius);
+                const tooltipPos = getLabelPosition(centerX, centerY, midAngle, tooltipRadius, [], 0, '');
                 const tooltipX = tooltipPos.x;
                 const tooltipY = tooltipPos.y;
 
@@ -276,17 +399,19 @@ export const AnimatedPieChart = ({ data, centerLabel, centerValue, size = 400 })
         );
       })()}
 
-      {/* Legend Below Chart */}
-      <div className="absolute bottom-0 left-0 right-0 flex flex-wrap items-center justify-center gap-6 px-4 pb-3">
-        {data.map((item, index) => (
-          <div key={index} className="flex items-center gap-2.5">
-            <div 
-              className="w-4 h-4 rounded-sm"
-              style={{ backgroundColor: item.color }}
-            />
-            <span className="text-gray-300 text-sm font-medium">{item.name}</span>
-          </div>
-        ))}
+      {/* Legend Below Chart - 2 rows layout */}
+      <div className="absolute bottom-0 left-0 right-0 px-4 pb-3">
+        <div className="grid grid-cols-3 gap-x-4 gap-y-2 justify-items-center">
+          {data.map((item, index) => (
+            <div key={index} className="flex items-center gap-2">
+              <div 
+                className="w-3 h-3 rounded-sm flex-shrink-0"
+                style={{ backgroundColor: item.color }}
+              />
+              <span className="text-gray-300 text-xs font-medium whitespace-nowrap">{item.name}</span>
+            </div>
+          ))}
+        </div>
       </div>
     </div>
   );

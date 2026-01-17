@@ -21,4 +21,7 @@ router.get('/connection', authenticateToken, shopifyController.getConnection);
 // DELETE /api/shopify/connection - Disconnect store
 router.delete('/connection', authenticateToken, shopifyController.disconnect);
 
+// GET /api/shopify/abandoned-carts - Get abandoned cart checkouts
+router.get('/abandoned-carts', authenticateToken, shopifyController.getAbandonedCarts);
+
 module.exports = router;

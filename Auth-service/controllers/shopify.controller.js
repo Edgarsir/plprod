@@ -341,6 +341,119 @@ class ShopifyController {
     }
   }
 
+  /**
+   * Get Abandoned Cart Checkouts
+   * 
+   * @route GET /api/shopify/abandoned-carts
+   * @access Protected
+   */
+  async getAbandonedCarts(req, res) {
+    try {
+      const userId = req.user.userId;
+      console.log(`🛒 Fetching abandoned carts for user: ${userId}`);
+
+      // Get Shopify connection
+      const command = new GetCommand({
+        TableName: CONNECTIONS_TABLE,
+        Key: { userId }
+      });
+
+      const result = await dynamoDB.send(command);
+
+      if (!result.Item || result.Item.status !== 'active') {
+        return res.status(404).json({ 
+          error: 'No active Shopify connection found',
+          message: 'Please connect your Shopify store first' 
+        });
+      }
+
+      const { shopUrl, accessToken } = result.Item;
+      console.log(`🔗 Using connection: ${shopUrl}`);
+
+      // Fetch abandoned checkouts from Shopify
+      const response = await axios.get(
+        `https://${shopUrl}/admin/api/${SHOPIFY_API_VERSION}/checkouts.json`,
+        {
+          headers: {
+            'X-Shopify-Access-Token': accessToken
+          },
+          params: {
+            status: 'open',
+            limit: 250,
+            since_id: 0
+          },
+          timeout: 10000
+        }
+      );
+
+      const checkouts = response.data.checkouts || [];
+      console.log(`📦 Found ${checkouts.length} abandoned checkouts`);
+
+      // Transform data for frontend
+      const abandonedCarts = checkouts.map(checkout => ({
+        id: checkout.id,
+        customerName: checkout.customer ? 
+          `${checkout.customer.first_name || ''} ${checkout.customer.last_name || ''}`.trim() || 
+          checkout.email?.split('@')[0] || 'Unknown Customer' :
+          checkout.email?.split('@')[0] || 'Unknown Customer',
+        email: checkout.email,
+        phone: checkout.customer?.phone || checkout.billing_address?.phone || checkout.shipping_address?.phone || null,
+        cartValue: checkout.total_price ? `₹${parseFloat(checkout.total_price).toLocaleString('en-IN')}` : '₹0',
+        currency: checkout.currency || 'INR',
+        createdAt: checkout.created_at,
+        updatedAt: checkout.updated_at,
+        abandonedCheckoutUrl: checkout.abandoned_checkout_url,
+        lineItems: checkout.line_items?.map(item => ({
+          title: item.title,
+          quantity: item.quantity,
+          price: item.price,
+          variant_title: item.variant_title
+        })) || [],
+        totalItems: checkout.line_items?.reduce((sum, item) => sum + item.quantity, 0) || 0,
+        billingAddress: checkout.billing_address,
+        shippingAddress: checkout.shipping_address,
+        note: checkout.note,
+        source: checkout.source_name,
+        gateway: checkout.gateway
+      }));
+
+      // Sort by most recent first
+      abandonedCarts.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+
+      console.log(`✅ Returning ${abandonedCarts.length} abandoned carts`);
+
+      res.json({
+        success: true,
+        abandonedCarts,
+        total: abandonedCarts.length,
+        metadata: {
+          shopUrl,
+          fetchedAt: new Date().toISOString()
+        }
+      });
+
+    } catch (error) {
+      console.error('❌ Get abandoned carts error:', error);
+      
+      if (error.response) {
+        console.error(`   Status: ${error.response.status}`);
+        console.error(`   Error: ${JSON.stringify(error.response.data)}`);
+        
+        if (error.response.status === 401) {
+          return res.status(401).json({
+            error: 'Shopify authentication failed',
+            message: 'Your Shopify connection has expired. Please reconnect your store.'
+          });
+        }
+      }
+
+      res.status(500).json({ 
+        error: 'Failed to fetch abandoned carts',
+        message: error.message 
+      });
+    }
+  }
+
   // Helper Methods
 
   /**

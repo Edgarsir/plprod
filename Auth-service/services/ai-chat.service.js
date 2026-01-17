@@ -33,6 +33,302 @@ const client = new DynamoDBClient({ region: process.env.AWS_REGION });
 const docClient = DynamoDBDocumentClient.from(client);
 
 /**
+ * Fetch comprehensive dashboard data using the same controller logic
+ * This ensures chatbot shows exactly the same metrics as dashboard
+ */
+const fetchDashboardData = async (userId, startDate, endDate) => {
+  try {
+    console.log(`📊 Chatbot: Fetching dashboard data for ${userId} from ${startDate.toISOString().split('T')[0]} to ${endDate.toISOString().split('T')[0]}`);
+    
+    // Import the dashboard controller functions
+    const { QueryCommand } = require('@aws-sdk/lib-dynamodb');
+    
+    // Fetch all required data (same as dashboard controller)
+    const [shopifyOrders, shopifyProducts, metaInsights, shiprocketShipments, businessExpenses] = await Promise.all([
+      fetchShopifyOrders(userId, startDate, endDate),
+      fetchShopifyProducts(userId),
+      fetchMetaInsights(userId, startDate, endDate),
+      fetchShiprocketShipments(userId, startDate, endDate),
+      fetchBusinessExpenses(userId, startDate, endDate)
+    ]);
+    
+    console.log(`📊 Chatbot Data Fetched: Orders=${shopifyOrders.length}, Products=${shopifyProducts.length}, Meta=${metaInsights.length}, Shiprocket=${shiprocketShipments.length}`);
+    
+    // Calculate Shopify Dashboard metrics (same logic as dashboard controller)
+    const shopifyMetrics = calculateShopifyMetrics(shopifyOrders, shopifyProducts, metaInsights, shiprocketShipments, businessExpenses);
+    
+    // Calculate Shiprocket Dashboard metrics (same logic as dashboard controller)  
+    const shiprocketMetrics = calculateShiprocketMetrics(shiprocketShipments, metaInsights, businessExpenses);
+    
+    return {
+      shopify: shopifyMetrics,
+      shiprocket: shiprocketMetrics,
+      dateRange: {
+        startDate: startDate.toISOString().split('T')[0],
+        endDate: endDate.toISOString().split('T')[0]
+      }
+    };
+    
+  } catch (error) {
+    console.error('❌ Chatbot: Error fetching dashboard data:', error.message);
+    console.error('❌ Chatbot: Error stack:', error.stack);
+    
+    // Return error info for debugging
+    return {
+      error: error.message,
+      shopify: null,
+      shiprocket: null
+    };
+  }
+};
+
+// Helper functions to fetch data (same as dashboard controller)
+async function fetchShopifyOrders(userId, startDate, endDate) {
+  try {
+    const params = {
+      TableName: process.env.SHOPIFY_ORDERS_TABLE || 'shopify_orders',
+      KeyConditionExpression: 'userId = :userId',
+      ExpressionAttributeValues: { ':userId': userId }
+    };
+    
+    let allOrders = [];
+    let lastEvaluatedKey = null;
+    
+    do {
+      const command = new QueryCommand({
+        ...params,
+        ...(lastEvaluatedKey && { ExclusiveStartKey: lastEvaluatedKey })
+      });
+      const result = await docClient.send(command);
+      allOrders = allOrders.concat(result.Items || []);
+      lastEvaluatedKey = result.LastEvaluatedKey;
+    } while (lastEvaluatedKey);
+    
+    // Filter by date and status (same as dashboard)
+    const filteredOrders = allOrders.filter(order => {
+      if (!order.createdAt) return false;
+      const orderDate = new Date(order.createdAt);
+      const financialStatus = (order.financialStatus || '').toLowerCase();
+      return orderDate >= startDate && 
+             orderDate <= endDate && 
+             !(financialStatus === 'refunded' || financialStatus === 'voided' || financialStatus === 'cancelled');
+    });
+    
+    console.log(`📦 Chatbot: Fetched ${allOrders.length} total orders, ${filteredOrders.length} valid orders`);
+    return filteredOrders;
+  } catch (error) {
+    console.error('❌ Chatbot: Error fetching Shopify orders:', error.message);
+    return [];
+  }
+}
+
+async function fetchShopifyProducts(userId) {
+  try {
+    const command = new QueryCommand({
+      TableName: process.env.SHOPIFY_PRODUCTS_TABLE || 'shopify_products',
+      KeyConditionExpression: 'userId = :userId',
+      ExpressionAttributeValues: { ':userId': userId },
+      ProjectionExpression: 'userId, productId, manufacturingCost, title'
+    });
+    const result = await docClient.send(command);
+    console.log(`📦 Chatbot: Fetched ${(result.Items || []).length} products`);
+    return result.Items || [];
+  } catch (error) {
+    console.error('❌ Chatbot: Error fetching Shopify products:', error.message);
+    return [];
+  }
+}
+
+async function fetchMetaInsights(userId, startDate, endDate) {
+  try {
+    const command = new QueryCommand({
+      TableName: process.env.META_INSIGHTS_TABLE || 'meta_insights',
+      KeyConditionExpression: 'userId = :userId',
+      ExpressionAttributeValues: { ':userId': userId }
+    });
+    const result = await docClient.send(command);
+    
+    // Filter by date
+    const filteredInsights = (result.Items || []).filter(insight => {
+      if (!insight.date) return false;
+      const insightDate = new Date(insight.date);
+      return insightDate >= startDate && insightDate <= endDate;
+    });
+    
+    console.log(`📊 Chatbot: Fetched ${(result.Items || []).length} total insights, ${filteredInsights.length} in date range`);
+    return filteredInsights;
+  } catch (error) {
+    console.error('❌ Chatbot: Error fetching Meta insights:', error.message);
+    return [];
+  }
+}
+
+async function fetchShiprocketShipments(userId, startDate, endDate) {
+  try {
+    const command = new QueryCommand({
+      TableName: process.env.SHIPROCKET_SHIPMENTS_TABLE || 'shiprocket_shipments',
+      KeyConditionExpression: 'userId = :userId',
+      ExpressionAttributeValues: { ':userId': userId }
+    });
+    const result = await docClient.send(command);
+    
+    // Filter by date if createdAt exists
+    const filteredShipments = (result.Items || []).filter(shipment => {
+      if (!shipment.createdAt) return true; // Include if no date filter possible
+      const shipmentDate = new Date(shipment.createdAt);
+      return shipmentDate >= startDate && shipmentDate <= endDate;
+    });
+    
+    console.log(`🚚 Chatbot: Fetched ${(result.Items || []).length} total shipments, ${filteredShipments.length} in date range`);
+    return filteredShipments;
+  } catch (error) {
+    console.error('❌ Chatbot: Error fetching Shiprocket shipments:', error.message);
+    return [];
+  }
+}
+
+async function fetchBusinessExpenses(userId, startDate, endDate) {
+  try {
+    const command = new QueryCommand({
+      TableName: process.env.BUSINESS_EXPENSES_TABLE || 'business_expenses',
+      KeyConditionExpression: 'userId = :userId',
+      ExpressionAttributeValues: { ':userId': userId }
+    });
+    const result = await docClient.send(command);
+    console.log(`💰 Chatbot: Fetched ${(result.Items || []).length} business expense records`);
+    return result.Items || [];
+  } catch (error) {
+    console.error('❌ Chatbot: Error fetching business expenses:', error.message);
+    return [];
+  }
+}
+
+// Simplified metric calculations (key metrics from dashboard)
+function calculateShopifyMetrics(orders, products, metaInsights, shiprocketShipments, businessExpenses) {
+  // Revenue calculation (same as dashboard)
+  const revenue = orders.reduce((sum, order) => {
+    const subtotal = parseFloat(order.subtotalPrice || 0);
+    const total = parseFloat(order.totalPrice || 0);
+    return sum + (subtotal > 0 ? subtotal : total);
+  }, 0);
+  
+  // COGS calculation (same as dashboard)
+  const productMap = new Map();
+  products.forEach(p => {
+    if (p.productId && p.manufacturingCost) {
+      productMap.set(p.productId.toString(), parseFloat(p.manufacturingCost) || 0);
+    }
+  });
+  
+  let cogs = 0;
+  orders.forEach(order => {
+    (order.lineItems || []).forEach(item => {
+      const productId = item.product_id?.toString();
+      const unitCost = productMap.get(productId) || 0;
+      const quantity = item.quantity || 0;
+      cogs += unitCost * quantity;
+    });
+  });
+  
+  // Other calculations (same as dashboard)
+  const adSpend = metaInsights.reduce((sum, insight) => sum + (parseFloat(insight.adSpend) || 0), 0);
+  const shippingCost = shiprocketShipments.reduce((sum, s) => sum + (parseFloat(s.freightCharges) || 0), 0);
+  
+  // Business expenses calculation
+  const totalBusinessExpenses = businessExpenses.reduce((sum, expense) => {
+    return sum + (parseFloat(expense.agencyFees) || 0) + 
+               (parseFloat(expense.rtoHandlingFees) || 0) + 
+               (parseFloat(expense.staffFees) || 0) + 
+               (parseFloat(expense.officeRent) || 0) + 
+               (parseFloat(expense.otherBusinessExpenses) || 0);
+  }, 0);
+  
+  // Profit calculations
+  const grossProfit = revenue - cogs;
+  const netProfit = revenue - (cogs + adSpend + shippingCost + totalBusinessExpenses);
+  
+  // Margins
+  const grossProfitMargin = revenue > 0 ? (grossProfit / revenue) * 100 : 0;
+  const netProfitMargin = revenue > 0 ? (netProfit / revenue) * 100 : 0;
+  
+  // Other metrics
+  const totalOrders = orders.length;
+  const roas = adSpend > 0 ? revenue / adSpend : 0;
+  const poas = adSpend > 0 ? netProfit / adSpend : 0;
+  const aov = totalOrders > 0 ? revenue / totalOrders : 0;
+  const cpp = totalOrders > 0 && adSpend > 0 ? adSpend / totalOrders : 0;
+  const netProfitPerOrder = totalOrders > 0 ? netProfit / totalOrders : 0;
+  const shippingPerOrder = totalOrders > 0 ? shippingCost / totalOrders : 0;
+  
+  return {
+    totalOrders,
+    revenue,
+    cogs,
+    adSpend,
+    shippingCost,
+    shippingPerOrder,
+    businessExpenses: totalBusinessExpenses,
+    netProfit,
+    grossProfit,
+    grossProfitMargin,
+    netProfitMargin,
+    netProfitPerOrder,
+    roas,
+    poas,
+    aov,
+    cpp
+  };
+}
+
+function calculateShiprocketMetrics(shiprocketShipments, metaInsights, businessExpenses) {
+  // Shiprocket specific calculations (same as shiprocket dashboard controller)
+  const deliveredShipments = shiprocketShipments.filter(s => {
+    const status = (s.status || '').toUpperCase();
+    const code = parseInt(s.statusCode) || 0;
+    return status === 'DELIVERED' || code === 6 || code === 7 || code === 8;
+  });
+  
+  const revenue = deliveredShipments.reduce((sum, s) => sum + (parseFloat(s.orderAmount) || 0), 0);
+  const shippingCharges = shiprocketShipments.reduce((sum, s) => sum + (parseFloat(s.freightCharges) || 0), 0);
+  const adSpend = metaInsights.reduce((sum, insight) => sum + (parseFloat(insight.adSpend) || 0), 0);
+  
+  // Business expenses
+  const totalBusinessExpenses = businessExpenses.reduce((sum, expense) => {
+    return sum + (parseFloat(expense.agencyFees) || 0) + 
+               (parseFloat(expense.rtoHandlingFees) || 0) + 
+               (parseFloat(expense.staffFees) || 0) + 
+               (parseFloat(expense.officeRent) || 0) + 
+               (parseFloat(expense.otherBusinessExpenses) || 0);
+  }, 0);
+  
+  const netProfit = revenue - (adSpend + shippingCharges + totalBusinessExpenses);
+  const netProfitMargin = revenue > 0 ? (netProfit / revenue) * 100 : 0;
+  const deliveredCount = deliveredShipments.length;
+  const roas = adSpend > 0 ? revenue / adSpend : 0;
+  const aov = deliveredCount > 0 ? revenue / deliveredCount : 0;
+  const cpp = deliveredCount > 0 && adSpend > 0 ? adSpend / deliveredCount : 0;
+  const netProfitPerOrder = deliveredCount > 0 ? netProfit / deliveredCount : 0;
+  const shippingPerOrder = deliveredCount > 0 ? shippingCharges / deliveredCount : 0;
+  
+  return {
+    revenue,
+    netProfit,
+    netProfitMargin,
+    netProfitPerOrder,
+    adSpend,
+    businessExpenses: totalBusinessExpenses,
+    shippingCharges,
+    shippingPerOrder,
+    deliveredOrders: deliveredCount,
+    roas,
+    aov,
+    cpp,
+    cogs: 0, // Not available in shiprocket
+    grossProfit: 0 // Cannot calculate without COGS
+  };
+}
+
+/**
  * Parse user query to determine intent
  * 
  * PURPOSE: Analyze user's natural language query to understand what data they need
@@ -323,14 +619,23 @@ const fetchRelevantData = async (userId, intent) => {
         data.marketing = metaResult.Items || [];
         
         // Calculate summary
+        const totalSpend = data.marketing.reduce((sum, m) => sum + (parseFloat(m.adSpend) || 0), 0);
+        const totalReach = data.marketing.reduce((sum, m) => sum + (parseInt(m.reach) || 0), 0);
+        const totalClicks = data.marketing.reduce((sum, m) => sum + (parseInt(m.linkClicks) || 0), 0);
+        
+        // Calculate ROAS properly: Revenue / Ad Spend (same as dashboard)
+        const totalRevenue = data.ordersSummary ? data.ordersSummary.revenue : 0;
+        const calculatedROAS = totalSpend > 0 ? totalRevenue / totalSpend : 0;
+        
         data.marketingSummary = {
-          totalSpend: data.marketing.reduce((sum, m) => sum + (parseFloat(m.adSpend) || 0), 0),
-          totalReach: data.marketing.reduce((sum, m) => sum + (parseInt(m.reach) || 0), 0),
-          totalClicks: data.marketing.reduce((sum, m) => sum + (parseInt(m.linkClicks) || 0), 0),
-          avgROAS: data.marketing.length > 0
-            ? data.marketing.reduce((sum, m) => sum + (parseFloat(m.roas) || 0), 0) / data.marketing.length
-            : 0
+          totalSpend: totalSpend,
+          totalReach: totalReach,
+          totalClicks: totalClicks,
+          avgROAS: calculatedROAS,
+          totalRevenue: totalRevenue
         };
+        
+        console.log(`📊 Chatbot Marketing Summary: Spend=₹${totalSpend}, Revenue=₹${totalRevenue}, ROAS=${calculatedROAS.toFixed(2)}`);
       } catch (err) {
         console.log('Marketing fetch error:', err.message);
       }
@@ -398,7 +703,24 @@ const generateTemplateResponse = (intent, data) => {
       
     case 'marketing':
       if (marketingSummary) {
-        return `Marketing performance for ${intent.timeframe}: Total spend ₹${marketingSummary.totalSpend.toLocaleString('en-IN')}, Reach: ${marketingSummary.totalReach.toLocaleString('en-IN')}, Clicks: ${marketingSummary.totalClicks.toLocaleString('en-IN')}, Average ROAS: ${marketingSummary.avgROAS.toFixed(2)}x.`;
+        const roasText = marketingSummary.avgROAS > 0 
+          ? `ROAS: ${marketingSummary.avgROAS.toFixed(2)}x (₹${marketingSummary.totalRevenue.toLocaleString('en-IN')} revenue from ₹${marketingSummary.totalSpend.toLocaleString('en-IN')} spend)`
+          : `ROAS: 0 (No revenue attributed to ad spend)`;
+        
+        let response = `Marketing performance for ${intent.timeframe}: Total spend ₹${marketingSummary.totalSpend.toLocaleString('en-IN')}, Reach: ${marketingSummary.totalReach.toLocaleString('en-IN')}, Clicks: ${marketingSummary.totalClicks.toLocaleString('en-IN')}, ${roasText}.`;
+        
+        // Add additional metrics if available from dashboard data
+        if (marketingSummary.aov) {
+          response += ` Average Order Value: ₹${marketingSummary.aov.toLocaleString('en-IN')}.`;
+        }
+        if (marketingSummary.cpp) {
+          response += ` Cost Per Purchase: ₹${marketingSummary.cpp.toLocaleString('en-IN')}.`;
+        }
+        if (marketingSummary.orderCount) {
+          response += ` Total Orders: ${marketingSummary.orderCount}.`;
+        }
+        
+        return response;
       }
       return `No marketing data available for ${intent.timeframe}.`;
       
@@ -417,7 +739,10 @@ const generateTemplateResponse = (intent, data) => {
         parts.push(`Orders: ${ordersSummary.total} orders, Revenue: ₹${ordersSummary.revenue.toLocaleString('en-IN')}`);
       }
       if (marketingSummary) {
-        parts.push(`Marketing: ₹${marketingSummary.totalSpend.toLocaleString('en-IN')} spend, ${marketingSummary.avgROAS.toFixed(2)}x ROAS`);
+        const roasText = marketingSummary.avgROAS > 0 
+          ? `${marketingSummary.avgROAS.toFixed(2)}x ROAS`
+          : `0 ROAS (no revenue from ads)`;
+        parts.push(`Marketing: ₹${marketingSummary.totalSpend.toLocaleString('en-IN')} spend, ${roasText}`);
       }
       if (shippingSummary) {
         parts.push(`Shipping: ${shippingSummary.total} shipments`);
@@ -493,15 +818,106 @@ const processChatQuery = async (userId, query) => {
     const intent = parseQueryIntent(query);
     console.log('Query intent:', intent);
 
-    // 2. Fetch relevant data from DynamoDB
-    const data = await fetchRelevantData(userId, intent);
-    console.log('Fetched data summaries:', {
-      orders: data.ordersSummary,
-      marketing: data.marketingSummary,
-      shipping: data.shippingSummary
+    // 2. Calculate date range for dashboard data
+    let startDate = new Date();
+    let endDate = new Date();
+    
+    if (intent.timeframe === 'custom' && intent.customDateRange) {
+      startDate = intent.customDateRange.startDate;
+      endDate = intent.customDateRange.endDate;
+    } else if (intent.timeframe === 'today') {
+      startDate.setHours(0, 0, 0, 0);
+    } else if (intent.timeframe === 'yesterday') {
+      startDate.setDate(endDate.getDate() - 1);
+      startDate.setHours(0, 0, 0, 0);
+      endDate.setDate(endDate.getDate() - 1);
+      endDate.setHours(23, 59, 59, 999);
+    } else if (intent.timeframe === 'week') {
+      startDate.setDate(endDate.getDate() - 7);
+    } else if (intent.timeframe === 'month') {
+      startDate.setMonth(endDate.getMonth() - 1);
+    }
+
+    // 3. Try to fetch comprehensive dashboard data, fallback to simple method if it fails
+    let dashboardData = null;
+    
+    try {
+      console.log('📊 Chatbot: Attempting comprehensive dashboard data fetch...');
+      dashboardData = await fetchDashboardData(userId, startDate, endDate);
+      
+      if (dashboardData && !dashboardData.error) {
+        console.log('✅ Chatbot: Comprehensive dashboard data fetched successfully');
+      } else {
+        console.log('⚠️ Chatbot: Comprehensive fetch returned error, falling back to simple method');
+        throw new Error(dashboardData?.error || 'Comprehensive fetch failed');
+      }
+    } catch (comprehensiveError) {
+      console.log('⚠️ Chatbot: Comprehensive dashboard fetch failed, using simple method:', comprehensiveError.message);
+      
+      // Fallback to the original simple data fetching method
+      const data = await fetchRelevantData(userId, intent);
+      
+      // Convert simple data to dashboard format
+      dashboardData = {
+        shopify: {
+          totalOrders: data.ordersSummary?.total || 0,
+          revenue: data.ordersSummary?.revenue || 0,
+          cogs: 0,
+          adSpend: data.marketingSummary?.totalSpend || 0,
+          shippingCost: 0,
+          shippingPerOrder: 0,
+          businessExpenses: 0,
+          netProfit: (data.ordersSummary?.revenue || 0) - (data.marketingSummary?.totalSpend || 0),
+          grossProfit: data.ordersSummary?.revenue || 0,
+          grossProfitMargin: 0,
+          netProfitMargin: 0,
+          netProfitPerOrder: 0,
+          roas: data.marketingSummary?.avgROAS || 0,
+          poas: 0,
+          aov: data.ordersSummary?.avgOrderValue || 0,
+          cpp: 0
+        },
+        shiprocket: {
+          revenue: data.ordersSummary?.revenue || 0,
+          netProfit: (data.ordersSummary?.revenue || 0) - (data.marketingSummary?.totalSpend || 0),
+          netProfitMargin: 0,
+          netProfitPerOrder: 0,
+          adSpend: data.marketingSummary?.totalSpend || 0,
+          businessExpenses: 0,
+          shippingCharges: 0,
+          shippingPerOrder: 0,
+          deliveredOrders: data.ordersSummary?.total || 0,
+          roas: data.marketingSummary?.avgROAS || 0,
+          aov: data.ordersSummary?.avgOrderValue || 0,
+          cpp: 0,
+          cogs: 0,
+          grossProfit: 0
+        },
+        dateRange: {
+          startDate: startDate.toISOString().split('T')[0],
+          endDate: endDate.toISOString().split('T')[0]
+        },
+        fallbackMode: true
+      };
+    }
+    
+    if (!dashboardData) {
+      return {
+        response: "I'm having trouble accessing your dashboard data right now. Please try again later.",
+        intent: intent.type,
+        timeframe: intent.timeframe,
+        dataAvailable: false
+      };
+    }
+    
+    console.log('Dashboard data available:', {
+      shopify: Object.keys(dashboardData.shopify),
+      shiprocket: Object.keys(dashboardData.shiprocket),
+      dateRange: dashboardData.dateRange,
+      fallbackMode: dashboardData.fallbackMode || false
     });
 
-    // 3. Build context for AI with actual date range
+    // 4. Build context for AI with exact dashboard metrics
     const now = new Date();
     let dateRangeText = '';
     
@@ -515,10 +931,6 @@ const processChatQuery = async (userId, query) => {
       const yesterday = new Date();
       yesterday.setDate(now.getDate() - 1);
       dateRangeText = `Yesterday (${yesterday.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })})`;
-    } else if (intent.timeframe === 'day_before_yesterday') {
-      const dayBefore = new Date();
-      dayBefore.setDate(now.getDate() - 2);
-      dateRangeText = `Day before yesterday (${dayBefore.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })})`;
     } else if (intent.timeframe === 'week') {
       const weekStart = new Date();
       weekStart.setDate(now.getDate() - 7);
@@ -527,32 +939,54 @@ const processChatQuery = async (userId, query) => {
       const monthStart = new Date();
       monthStart.setMonth(now.getMonth() - 1);
       dateRangeText = `Last 30 days (${monthStart.toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })} to ${now.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })})`;
-    } else if (intent.timeframe === 'future') {
-      dateRangeText = `Future predictions`;
     }
     
+    // Build comprehensive context with exact dashboard metrics
     let contextParts = [];
     
-    if (data.ordersSummary) {
-      contextParts.push(`Orders (${dateRangeText}): ${data.ordersSummary.total} orders, Total Revenue: ₹${data.ordersSummary.revenue.toFixed(2)}, Avg Order Value: ₹${data.ordersSummary.avgOrderValue.toFixed(2)}`);
-    }
+    // Shopify Dashboard Metrics
+    const shopify = dashboardData.shopify;
+    contextParts.push(`SHOPIFY DASHBOARD (${dateRangeText}):`);
+    contextParts.push(`• Total Orders: ${shopify.totalOrders}`);
+    contextParts.push(`• Revenue: ₹${shopify.revenue.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
+    contextParts.push(`• COGS: ₹${shopify.cogs.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
+    contextParts.push(`• Ad Spend: ₹${shopify.adSpend.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
+    contextParts.push(`• Shipping Cost: ₹${shopify.shippingCost.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
+    contextParts.push(`• Shipping Per Order: ₹${shopify.shippingPerOrder.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
+    contextParts.push(`• Business Expenses: ₹${shopify.businessExpenses.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
+    contextParts.push(`• Net Profit: ₹${shopify.netProfit.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
+    contextParts.push(`• Gross Profit: ₹${shopify.grossProfit.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
+    contextParts.push(`• Gross Profit Margin: ${shopify.grossProfitMargin.toFixed(2)}%`);
+    contextParts.push(`• Net Profit Margin: ${shopify.netProfitMargin.toFixed(2)}%`);
+    contextParts.push(`• Net Profit Per Order: ₹${shopify.netProfitPerOrder.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
+    contextParts.push(`• ROAS: ${shopify.roas.toFixed(2)}`);
+    contextParts.push(`• POAS: ${shopify.poas.toFixed(2)}`);
+    contextParts.push(`• AOV: ₹${shopify.aov.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
+    contextParts.push(`• CPP: ₹${shopify.cpp.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
     
-    if (data.marketingSummary) {
-      contextParts.push(`Marketing (${dateRangeText}): Spend: ₹${data.marketingSummary.totalSpend.toFixed(2)}, Reach: ${data.marketingSummary.totalReach.toLocaleString()}, Clicks: ${data.marketingSummary.totalClicks}, Avg ROAS: ${data.marketingSummary.avgROAS.toFixed(2)}`);
-    }
+    contextParts.push(''); // Empty line
     
-    if (data.shippingSummary) {
-      const statusStr = Object.entries(data.shippingSummary.statusBreakdown)
-        .map(([status, count]) => `${status}: ${count}`)
-        .join(', ');
-      contextParts.push(`Shipping (${dateRangeText}): Total ${data.shippingSummary.total} shipments (${statusStr})`);
-    }
+    // Shiprocket Dashboard Metrics
+    const shiprocket = dashboardData.shiprocket;
+    contextParts.push(`SHIPPING DASHBOARD (${dateRangeText}):`);
+    contextParts.push(`• Revenue: ₹${shiprocket.revenue.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
+    contextParts.push(`• Net Profit: ₹${shiprocket.netProfit.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
+    contextParts.push(`• Net Profit Margin: ${shiprocket.netProfitMargin.toFixed(2)}%`);
+    contextParts.push(`• Net Profit Per Order: ₹${shiprocket.netProfitPerOrder.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
+    contextParts.push(`• Ad Spend: ₹${shiprocket.adSpend.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
+    contextParts.push(`• Business Expenses: ₹${shiprocket.businessExpenses.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
+    contextParts.push(`• Shipping Charges: ₹${shiprocket.shippingCharges.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
+    contextParts.push(`• Shipping Per Order: ₹${shiprocket.shippingPerOrder.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
+    contextParts.push(`• Delivered Orders: ${shiprocket.deliveredOrders}`);
+    contextParts.push(`• ROAS: ${shiprocket.roas.toFixed(2)}`);
+    contextParts.push(`• AOV: ₹${shiprocket.aov.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
+    contextParts.push(`• CPP: ₹${shiprocket.cpp.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
+    contextParts.push(`• COGS: ${shiprocket.cogs === 0 ? '--' : '₹' + shiprocket.cogs.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
+    contextParts.push(`• Gross Profit: ${shiprocket.grossProfit === 0 ? '--' : '₹' + shiprocket.grossProfit.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
 
-    const context = contextParts.length > 0 
-      ? contextParts.join('\n') 
-      : 'No recent data available for this query.';
+    const context = contextParts.join('\n');
 
-    // 4. Generate AI response (with fallback)
+    // 5. Generate AI response (with fallback)
     let prompt = '';
     
     if (intent.timeframe === 'future') {
@@ -570,27 +1004,31 @@ Respond politely that:
 
 Be friendly and helpful in your response.`;
     } else {
-      // For historical data queries
-      prompt = `You are a helpful e-commerce business analytics assistant. 
-Answer questions based ONLY on the provided business data. 
-Be concise, friendly, and provide actionable insights.
-Always format currency as ₹ (Indian Rupees).
+      // For historical data queries with comprehensive dashboard metrics
+      prompt = `You are a business analytics assistant. Answer the user's question using the provided dashboard data. Be specific with numbers and provide insights.
 
-Business Data:
+BUSINESS DATA:
 ${context}
 
-User Question: ${query}
+USER QUESTION: ${query}
 
-Provide a clear, helpful answer based on the data above.`;
+Instructions:
+- Use exact numbers from the dashboard data above
+- Format currency as ₹X,XXX (Indian format)
+- Provide insights and comparisons when relevant
+- If asked about specific metrics, reference both Shopify and Shipping dashboards when applicable
+- Be conversational but precise with data
+- The data updates daily as new orders and transactions come in`;
     }
 
-    const aiResponse = await generateAIResponse(prompt, intent, data);
+    const aiResponse = await generateAIResponse(prompt, intent, { dashboardData });
     
     return {
       response: aiResponse,
       intent: intent.type,
       timeframe: intent.timeframe,
-      dataAvailable: contextParts.length > 0
+      dataAvailable: true,
+      dashboardData: dashboardData
     };
   } catch (error) {
     console.error('Error processing chat query:', error);

@@ -914,6 +914,7 @@ function calculateShiprocketSummary(orders, products, metaInsights, shiprocketSh
     // Cost Breakdown
     { title: 'COGS', value: `₹${shiprocketCogs.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`, formula: 'Cost of Goods Sold for delivered orders' },
     { title: 'Shipping Cost', value: `₹${shippingCost.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`, formula: 'Total logistics expense' },
+    { title: 'Shipping Per Order', value: `₹${deliveredOrderCount > 0 ? (shippingCost / deliveredOrderCount).toLocaleString('en-IN', { maximumFractionDigits: 0 }) : '0'}`, formula: 'Shipping Cost / Delivered Orders' },
     { title: 'Ad Spend', value: `₹${adSpend.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`, formula: 'Total marketing spend' },
     { title: 'Business Expenses', value: `₹${totalBusinessExpenses.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`, formula: 'Agency + Gateway + Staff + Rent + Other' },
     
@@ -922,6 +923,7 @@ function calculateShiprocketSummary(orders, products, metaInsights, shiprocketSh
     { title: 'Net Profit', value: `₹${netProfit.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`, formula: 'Revenue - (COGS + Ad Spend + Shipping + Business Expenses)' },
     { title: 'Gross Profit Margin', value: `${grossProfitMargin.toFixed(2)}%`, formula: '(Gross Profit / Revenue) × 100' },
     { title: 'Net Profit Margin', value: `${netProfitMargin.toFixed(2)}%`, formula: '(Net Profit / Revenue) × 100' },
+    { title: 'Net Profit Per Order', value: `₹${deliveredOrderCount > 0 ? (netProfit / deliveredOrderCount).toLocaleString('en-IN', { maximumFractionDigits: 0 }) : '0'}`, formula: 'Net Profit / Delivered Orders' },
     
     // Marketing Metrics
     { title: 'ROAS', value: roas.toFixed(2), formula: 'Revenue ÷ Ad Spend' },
@@ -1316,14 +1318,28 @@ function calculateSummary(orders, products, metaInsights, shiprocketShipments, o
 
   // Calculate COGS from Shopify orders only
   let cogs = 0;
+  console.log(`\n🔍 COGS CALCULATION DEBUG:`);
+  console.log(`   Products available: ${products.length}`);
+  console.log(`   ProductMap size: ${productMap.size}`);
+  console.log(`   Valid orders: ${validOrders.length}`);
+  
   validOrders.forEach(order => {
     (order.lineItems || []).forEach(item => {
       const productId = item.product_id?.toString();
       const unitCost = productMap.get(productId) || 0;
       const quantity = item.quantity || 0;
-      cogs += unitCost * quantity;
+      const itemCogs = unitCost * quantity;
+      cogs += itemCogs;
+      
+      if (itemCogs > 0) {
+        console.log(`   ✅ Product ${productId}: ${quantity} × ₹${unitCost} = ₹${itemCogs}`);
+      } else {
+        console.log(`   ❌ Product ${productId}: No COGS data (unitCost: ${unitCost}, quantity: ${quantity})`);
+      }
     });
   });
+  
+  console.log(`   📊 Total COGS: ₹${cogs}`);
 
   // Ad Spend (A) = Total amount spent on ads
   const adSpend = metaInsights.reduce((sum, insight) => sum + (insight.adSpend || 0), 0);
@@ -1361,8 +1377,119 @@ function calculateSummary(orders, products, metaInsights, shiprocketShipments, o
   const daysInPeriod = Math.ceil((new Date() - new Date(Date.now() - 30 * 24 * 60 * 60 * 1000)) / (1000 * 60 * 60 * 24));
   const monthlyMultiplier = daysInPeriod / 30;
   
+  // Calculate RTO count from shiprocket shipments
+  let rtoCount = 0;
+  let inTransitCount = 0;
+  let deliveredCount = 0;
+  let deliveredRevenue = 0;
+  let inTransitRevenue = 0;
+  
+  if (shiprocketShipments && shiprocketShipments.length > 0) {
+    const getStatus = (s) => (s.status || s.shipmentStatus || '').toUpperCase();
+    const getStatusCode = (s) => parseInt(s.statusCode) || 0;
+    
+    // Count RTO orders
+    rtoCount = shiprocketShipments.filter(s => {
+      const status = getStatus(s);
+      const code = getStatusCode(s);
+      return status.includes('RTO') || code === 9;
+    }).length;
+    
+    // Count Delivered orders and calculate their revenue
+    const deliveredShipments = shiprocketShipments.filter(s => {
+      const status = getStatus(s);
+      const code = getStatusCode(s);
+      return (status === 'DELIVERED' || code === 6 || code === 7 || code === 8) &&
+             !status.includes('RTO');
+    });
+    
+    deliveredCount = deliveredShipments.length;
+    
+    // Calculate delivered revenue directly from shiprocket data (same as shiprocket dashboard)
+    deliveredRevenue = deliveredShipments.reduce((sum, shipment) => {
+      // Use order total from shiprocket data directly
+      const orderTotal = parseFloat(
+        shipment.total || 
+        shipment.orderValue || 
+        shipment.totalAmount || 
+        shipment.amount || 
+        shipment.order_total ||
+        0
+      );
+      return sum + orderTotal;
+    }, 0);
+    
+    // Count In-Transit orders and calculate their revenue
+    const inTransitShipments = shiprocketShipments.filter(s => {
+      const status = getStatus(s);
+      const code = getStatusCode(s);
+      return (status === 'IN TRANSIT' || status === 'OUT FOR DELIVERY' || 
+              status === 'SHIPPED' || status === 'PICKED UP' ||
+              status.includes('TRANSIT') || status.includes('OUT FOR') ||
+              code === 4 || code === 5) &&
+             !status.includes('DELIVERED') && !status.includes('RTO');
+    });
+    
+    inTransitCount = inTransitShipments.length;
+    
+    // Calculate in-transit revenue directly from shiprocket data
+    inTransitRevenue = inTransitShipments.reduce((sum, shipment) => {
+      const orderTotal = parseFloat(
+        shipment.total || 
+        shipment.orderValue || 
+        shipment.totalAmount || 
+        shipment.amount || 
+        shipment.order_total ||
+        0
+      );
+      return sum + orderTotal;
+    }, 0);
+  }
+  
+  // Calculate Delivered AOV
+  const deliveredAOV = deliveredCount > 0 ? (deliveredRevenue / deliveredCount) : 0;
+  
+  // Calculate Historical Delivery Success Rate
+  const totalHistoricalOrders = deliveredCount + rtoCount;
+  const historicalDeliveryRate = totalHistoricalOrders > 0 ? (deliveredCount / totalHistoricalOrders) : 0;
+  
+  // Calculate Expected Delivery
+  const expectedDelivery = Math.round(inTransitCount * historicalDeliveryRate);
+  
+  // Calculate Expected Revenue = Expected Delivered Orders × Delivered AOV
+  const expectedRevenue = expectedDelivery * deliveredAOV;
+  
+  // Determine Risk Level based on success rate
+  let riskLevel = 'Unknown';
+  let riskColor = 'gray';
+  if (historicalDeliveryRate >= 0.85) {
+    riskLevel = '✅ Low Risk';
+    riskColor = 'green';
+  } else if (historicalDeliveryRate >= 0.70) {
+    riskLevel = '⚠️ Medium Risk';
+    riskColor = 'yellow';
+  } else if (historicalDeliveryRate > 0) {
+    riskLevel = '🚨 High Risk';
+    riskColor = 'red';
+  }
+  
+  console.log(`📦 Money at Risk Calculation:`, {
+    inTransitCount,
+    deliveredCount,
+    deliveredRevenue: `₹${deliveredRevenue.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`,
+    deliveredAOV: `₹${deliveredAOV.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`,
+    rtoCount,
+    historicalDeliveryRate: `${(historicalDeliveryRate * 100).toFixed(2)}%`,
+    expectedDelivery,
+    expectedRevenue: `₹${expectedRevenue.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`,
+    riskLevel
+  });
+  
+  console.log(`📦 RTO Calculation: ${rtoCount} RTO orders found`);
+  
   const agencyFees = (businessExpenses.agencyFees || 0) * monthlyMultiplier;
-  const rtoHandlingFees = (businessExpenses.rtoHandlingFees || 0) * monthlyMultiplier;
+  const rtoHandlingFeePerOrder = businessExpenses.rtoHandlingFees || 0;
+  const totalRtoHandlingFees = rtoCount * rtoHandlingFeePerOrder; // RTO count × fee per order
   const staffFees = (businessExpenses.staffFees || 0) * monthlyMultiplier;
   const officeRent = (businessExpenses.officeRent || 0) * monthlyMultiplier;
   const otherBusinessExpenses = (businessExpenses.otherExpenses || 0) * monthlyMultiplier;
@@ -1370,7 +1497,10 @@ function calculateSummary(orders, products, metaInsights, shiprocketShipments, o
   // Payment Gateway Fees (percentage of PREPAID revenue only)
   const paymentGatewayFees = prepaidRevenue * ((businessExpenses.paymentGatewayFeePercent || 2.5) / 100);
   
-  const totalBusinessExpenses = agencyFees + rtoHandlingFees + staffFees + officeRent + otherBusinessExpenses + paymentGatewayFees;
+  // Fixed Costs (Monthly expenses) - NOT including RTO as it's variable
+  const fixedCosts = agencyFees + staffFees + officeRent + otherBusinessExpenses;
+  
+  const totalBusinessExpenses = agencyFees + totalRtoHandlingFees + staffFees + officeRent + otherBusinessExpenses + paymentGatewayFees;
 
   // Profit Calculations (Based on Shopify Orders)
   const grossProfit = revenue - cogs;
@@ -1392,6 +1522,10 @@ function calculateSummary(orders, products, metaInsights, shiprocketShipments, o
     adSpend, 
     shippingCost,
     paymentGatewayFees,
+    rtoCount,
+    rtoHandlingFeePerOrder,
+    totalRtoHandlingFees,
+    fixedCosts,
     totalBusinessExpenses,
     grossProfit, 
     netProfit,
@@ -1410,7 +1544,19 @@ function calculateSummary(orders, products, metaInsights, shiprocketShipments, o
     { title: 'COGS', value: `₹${cogs.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`, formula: 'Cost of Goods Sold for Shopify orders' },
     { title: 'Ad Spend', value: `₹${adSpend.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`, formula: 'Total marketing spend from Meta' },
     { title: 'Shipping Cost', value: shippingCost > 0 ? `₹${shippingCost.toLocaleString('en-IN', { maximumFractionDigits: 0 })}` : '--', formula: 'Actual shipping cost from Shiprocket' },
+    { title: 'Shipping Per Order', value: shippingCost > 0 && totalOrders > 0 ? `₹${(shippingCost / totalOrders).toLocaleString('en-IN', { maximumFractionDigits: 0 })}` : '--', formula: 'Shipping Cost / Total Orders' },
     { title: 'Business Expenses', value: `₹${totalBusinessExpenses.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`, formula: 'Agency fees + RTO + Gateway + Staff + Rent + Other' },
+    
+    // New Cost Leakage Fields
+    { title: 'RTO Handling', value: `₹${totalRtoHandlingFees.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`, formula: `${rtoCount} RTO orders × ₹${rtoHandlingFeePerOrder} per order` },
+    { title: 'Gateway Fees', value: `₹${paymentGatewayFees.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`, formula: `${businessExpenses.paymentGatewayFeePercent || 2.5}% of ₹${prepaidRevenue.toLocaleString('en-IN', { maximumFractionDigits: 0 })} prepaid revenue` },
+    { title: 'Fixed Costs', value: `₹${fixedCosts.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`, formula: `Agency (₹${agencyFees.toFixed(0)}) + Staff (₹${staffFees.toFixed(0)}) + Rent (₹${officeRent.toFixed(0)}) + Other (₹${otherBusinessExpenses.toFixed(0)})` },
+    
+    // Money at Risk (Pending) Fields
+    { title: 'In-Transit Orders', value: inTransitCount.toLocaleString('en-IN'), formula: 'Orders currently in transit' },
+    { title: 'Expected Delivery', value: expectedDelivery.toLocaleString('en-IN'), formula: `${inTransitCount} orders × ${(historicalDeliveryRate * 100).toFixed(1)}% success rate` },
+    { title: 'Expected Revenue', value: `₹${expectedRevenue.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`, formula: `${expectedDelivery} expected deliveries × ₹${deliveredAOV.toLocaleString('en-IN', { maximumFractionDigits: 0 })} delivered AOV` },
+    { title: 'Risk Level', value: riskLevel, riskColor: riskColor, formula: `Based on ${(historicalDeliveryRate * 100).toFixed(1)}% historical delivery rate (${deliveredCount} delivered / ${totalHistoricalOrders} total)` },
     
     // Profit Metrics
     { title: 'Net Profit', value: `₹${netProfit.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`, formula: 'Revenue − (COGS + Ad Spend + Shipping + Business Expenses)' },
@@ -1419,6 +1565,7 @@ function calculateSummary(orders, products, metaInsights, shiprocketShipments, o
     // Margin Metrics
     { title: 'Gross Profit Margin', value: `${grossProfitMargin.toFixed(2)}%`, formula: '(Gross Profit / Revenue) × 100' },
     { title: 'Net Profit Margin', value: `${netProfitMargin.toFixed(2)}%`, formula: '(Net Profit / Revenue) × 100' },
+    { title: 'Net Profit Per Order', value: `₹${totalOrders > 0 ? (netProfit / totalOrders).toLocaleString('en-IN', { maximumFractionDigits: 0 }) : '0'}`, formula: 'Net Profit / Total Orders' },
     
     // Marketing Metrics
     { title: 'ROAS', value: roas.toFixed(2), formula: 'Revenue ÷ Ad Spend' },
@@ -1878,6 +2025,24 @@ function calculateWebsiteMetrics(orders, customers, metaInsights, shiprocketShip
 function calculateProductRankings(orders, products) {
   const productSales = {};
   
+  // Create a map of manufacturing costs (unit-level static value from database)
+  const manufacturingCostMap = {};
+  
+  console.log(`\n📦 PRODUCT RANKINGS - Manufacturing Cost Loading:`);
+  console.log(`   Total products available: ${products.length}`);
+  
+  products.forEach(product => {
+    if (product.productId && product.manufacturingCost) {
+      const cost = parseFloat(product.manufacturingCost) || 0;
+      manufacturingCostMap[product.productId.toString()] = cost;
+      console.log(`   ✅ Product ${product.productId} (${product.title}): Manufacturing Cost = ₹${cost}`);
+    } else {
+      console.log(`   ❌ Product ${product.productId || 'Unknown'}: No manufacturing cost (${product.manufacturingCost})`);
+    }
+  });
+  
+  console.log(`   📊 Manufacturing cost map size: ${Object.keys(manufacturingCostMap).length}`);
+  
   orders.forEach(order => {
     // Skip cancelled, refunded, or voided orders
     const financialStatus = (order.financialStatus || '').toLowerCase();
@@ -1887,13 +2052,22 @@ function calculateProductRankings(orders, products) {
     
     (order.lineItems || []).forEach(item => {
       const productId = item.product_id?.toString();
+      const unitCost = manufacturingCostMap[productId] || 0;
+      
       if (!productSales[productId]) {
         productSales[productId] = {
           id: productId,
           name: item.title || 'Unknown Product',
           sales: 0,
-          total: 0
+          total: 0,
+          unitManufacturingCost: unitCost
         };
+        
+        if (unitCost > 0) {
+          console.log(`   ✅ Matched: ${item.title} (ID: ${productId}) - Unit Cost: ₹${unitCost}`);
+        } else {
+          console.log(`   ❌ No Cost: ${item.title} (ID: ${productId}) - Not found in manufacturing cost map`);
+        }
       }
       productSales[productId].sales += item.quantity;
       productSales[productId].total += parseFloat(item.price || 0) * item.quantity;
@@ -1902,15 +2076,40 @@ function calculateProductRankings(orders, products) {
 
   const sorted = Object.values(productSales).sort((a, b) => b.sales - a.sales);
   
+  console.log(`\n📊 PRODUCT RANKINGS - Top 5 with COGS:`);
+  sorted.slice(0, 5).forEach((p, idx) => {
+    const cogs = p.unitManufacturingCost * p.sales;
+    const netProfit = p.total - cogs;
+    console.log(`   ${idx + 1}. ${p.name}: Sales=${p.sales}, Revenue=₹${p.total.toFixed(0)}, Unit Cost=₹${p.unitManufacturingCost}, COGS=₹${cogs.toFixed(0)}, Net Profit=₹${netProfit.toFixed(0)}`);
+  });
+  
   return {
-    bestSelling: sorted.slice(0, 5).map(p => ({
-      ...p,
-      total: `₹${p.total.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`
-    })),
-    leastSelling: sorted.slice(-5).reverse().map(p => ({
-      ...p,
-      total: `₹${p.total.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`
-    }))
+    bestSelling: sorted.slice(0, 5).map(p => {
+      // COGS = Manufacturing Cost per Unit × Quantity Sold (transaction-level aggregated value)
+      const cogs = p.unitManufacturingCost * p.sales;
+      // Net Profit = Revenue - COGS
+      const netProfit = p.total - cogs;
+      
+      return {
+        ...p,
+        total: `₹${p.total.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`,
+        cogs: cogs,
+        netProfit: netProfit
+      };
+    }),
+    leastSelling: sorted.slice(-5).reverse().map(p => {
+      // COGS = Manufacturing Cost per Unit × Quantity Sold (transaction-level aggregated value)
+      const cogs = p.unitManufacturingCost * p.sales;
+      // Net Profit = Revenue - COGS
+      const netProfit = p.total - cogs;
+      
+      return {
+        ...p,
+        total: `₹${p.total.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`,
+        cogs: cogs,
+        netProfit: netProfit
+      };
+    })
   };
 }
 

@@ -47,17 +47,26 @@ import { PulseLoader } from "react-spinners";
  * @param {string|number} value - Metric value (e.g., "₹125,000", "45")
  * @param {string} formula - Optional tooltip showing how metric is calculated
  */
-const Card = ({ title, value, formula }) => (
-  <div className="group relative bg-[#161616] p-4 rounded-xl tooltip-wrapper">
+const Card = ({ title, value, formula, decision, decisionColor, subtitle }) => (
+  <div className="group relative bg-[#161616] p-6 rounded-xl tooltip-wrapper">
     {formula && (
       <div className="bottom-full left-1/2 mb-2 w-max tooltip-box bg-gray-800 text-white text-xs rounded-md py-1 px-3 border border-gray-600 shadow-lg absolute transform -translate-x-1/2">
         {formula}
       </div>
     )}
-    <div className="text-sm text-gray-300">{title}</div>
-    <div className="text-xl font-bold text-white">
-      {value != null ? value : "—"}
-    </div>
+    <div className="text-base text-gray-300 mb-2">{title}</div>
+    {subtitle && (
+      <div className="text-xs text-gray-500 mb-1">{subtitle}</div>
+    )}
+    {decision ? (
+      <div className={`text-xl font-bold ${decisionColor || 'text-yellow-400'}`}>
+        {decision}
+      </div>
+    ) : (
+      <div className="text-3xl font-bold text-white">
+        {value != null ? value : "—"}
+      </div>
+    )}
   </div>
 );
 const CustomTooltip = ({ active, payload, label }) => {
@@ -315,6 +324,114 @@ const Dashboard = () => {
   const customerTypeByDay = dashboardData?.charts?.customerTypeByDay ?? [];
   const marketingChart = dashboardData?.charts?.marketing ?? [];
 
+  // Merge Shopify and Shipping data
+  const mergedDashboardData = useMemo(() => {
+    const findShopifyCard = (title) => summaryCards.find(c => c.title === title);
+    const findShippingCard = (title) => shiprocketData?.summary?.find(c => c.title === title);
+    const findShopifyShippingCard = (title) => shippingCards.find(c => c.title === title);
+    
+    // Helper to calculate decision for POAS
+    const getDecision = () => {
+      const poasCard = findShopifyCard('POAS');
+      if (!poasCard) return { text: 'Calculating...', color: 'text-gray-400' };
+      const poasValue = parseFloat(String(poasCard.value).replace(/[^0-9.-]/g, ''));
+      if (isNaN(poasValue)) return { text: 'No Data Available', color: 'text-gray-400' };
+      
+      if (poasValue < 0) {
+        return { 
+          text: '🚨 STOP SCALING - Fix Ads First', 
+          color: 'text-red-500',
+          subtitle: 'Losing money on every order'
+        };
+      } else if (poasValue >= 0 && poasValue < 0.5) {
+        return { 
+          text: '⚠️ DO NOT SCALE - Fix Ads First', 
+          color: 'text-orange-500',
+          subtitle: 'Barely profitable, fix costs'
+        };
+      } else if (poasValue >= 0.5 && poasValue < 1) {
+        return { 
+          text: '⚡ Scale Carefully', 
+          color: 'text-yellow-400',
+          subtitle: 'Profitable but watch margins'
+        };
+      } else if (poasValue >= 1 && poasValue < 2) {
+        return { 
+          text: '✅ Scale with Confidence', 
+          color: 'text-green-400',
+          subtitle: 'Good margins, scale safely'
+        };
+      } else {
+        return { 
+          text: '🚀 SCALE AGGRESSIVELY', 
+          color: 'text-emerald-400',
+          subtitle: 'Excellent margins, go big!'
+        };
+      }
+    };
+
+    const decision = getDecision();
+    
+    // Helper to get risk level color
+    const getRiskColor = (card) => {
+      if (!card || !card.riskColor) return 'text-white';
+      const colorMap = {
+        'green': 'text-green-400',
+        'yellow': 'text-yellow-400',
+        'red': 'text-red-500',
+        'gray': 'text-gray-400'
+      };
+      return colorMap[card.riskColor] || 'text-white';
+    };
+
+    return [
+      // Money Funnel (Reality) - 4 cards
+      { section: 'Money Funnel (₹ Reality)', cards: [
+        { ...findShopifyCard('Revenue'), title: 'Revenue Generated', subtitle: 'What Shopify shows' },
+        { ...findShippingCard('Revenue'), title: 'Revenue Earned', subtitle: 'Only delivered orders' },
+        { ...findShopifyCard('Net Profit'), title: 'Money Kept', subtitle: 'After ALL expenses' },
+        { ...findShopifyCard('Net Profit Margin'), title: 'Profit Margin', subtitle: 'Healthy but fragile' }
+      ]},
+      
+      // Can I Scale Ads? - 4 cards
+      { section: 'Can I Scale Ads?', cards: [
+        { ...findShopifyCard('Ad Spend'), title: 'Ad Spend' },
+        { ...findShopifyCard('ROAS'), title: 'ROAS' },
+        { ...findShopifyCard('POAS'), title: 'POAS' },
+        { title: 'Decision', decision: decision.text, decisionColor: decision.color, subtitle: decision.subtitle }
+      ]},
+      
+      // Unit Economics (Delivered Orders) - 4 cards
+      { section: 'Unit Economics (Delivered Orders)', cards: [
+        { ...findShippingCard('Delivered Orders'), title: 'Delivered Orders' },
+        { ...findShopifyCard('AOV'), title: 'Average Order Value' },
+        { ...findShopifyCard('Net Profit Per Order'), title: 'Profit per Order' },
+        { ...findShippingCard('Shipping Charges'), title: 'Shipping per Order' }
+      ]},
+      
+      // Cost Leakage (What's Hurting) - 4 cards
+      { section: "Cost Leakage (What's Hurting)", cards: [
+        { ...findShopifyCard('Shipping Cost'), title: 'Shipping Spend' },
+        { ...findShopifyCard('RTO Handling'), title: 'RTO Handling' },
+        { ...findShopifyCard('Gateway Fees'), title: 'Gateway Fees' },
+        { ...findShopifyCard('Fixed Costs'), title: 'Fixed Costs' }
+      ]},
+      
+      // Money at Risk (Pending) - 4 cards
+      { section: "Money at Risk (Pending)", cards: [
+        { ...findShopifyCard('In-Transit Orders'), title: 'In-Transit Orders' },
+        { ...findShopifyCard('Expected Delivery'), title: 'Expected Delivery' },
+        { ...findShopifyCard('Expected Revenue'), title: 'Expected Revenue' },
+        { 
+          ...findShopifyCard('Risk Level'), 
+          title: 'Risk Level',
+          decision: findShopifyCard('Risk Level')?.value,
+          decisionColor: getRiskColor(findShopifyCard('Risk Level'))
+        }
+      ]}
+    ];
+  }, [summaryCards, shiprocketData, shippingCards]);
+
   // Debug logging
   useEffect(() => {
     if (dashboardData) {
@@ -509,9 +626,9 @@ const Dashboard = () => {
   }
 
   return (
-    <div className="p-6 text-white space-y-6 overflow-x-hidden bg-[#0D1D1E] min-h-screen">
+    <div className="px-12 py-6 text-white space-y-6 overflow-x-hidden bg-[#0D1D1E] min-h-screen">
       <div className="flex justify-between items-center">
-        <h2 className="text-2xl font-bold">Dashboard</h2>
+        <h2 className="text-2xl font-bold">Shopify Dashboard</h2>
         <div className="flex items-center gap-4 relative">
           {/* Sync Shopify Orders Button */}
           <button
@@ -561,73 +678,86 @@ const Dashboard = () => {
         </div>
       </div>
 
-      <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-6 gap-4 w-full">
-        {summaryCards.map(({ title, value, formula }) => (
-          <Card key={title} title={title} value={value} formula={formula} />
-        ))}
-      </div>
-
-      {/* Shiprocket Metrics Section */}
-      {isLoadingShiprocket ? (
-        <div className="bg-[#00131C] rounded-2xl p-6">
-          <div className="flex items-center justify-center h-32">
-            <PulseLoader size={10} color="#12EB8E" />
-            <span className="ml-3 text-gray-400">Loading Shiprocket data...</span>
-          </div>
-        </div>
-      ) : shiprocketData && shiprocketData.summary ? (
-        <div className="bg-gradient-to-br from-[#001a1a] to-[#00131C] rounded-2xl p-6">
-          <div className="flex items-center justify-between mb-4">
-            <h3 className="text-xl font-bold text-white flex items-center gap-2">
-              📦 Shiprocket + Meta Data
-              <span className="text-xs bg-green-500/20 text-green-400 px-2 py-1 rounded">Live API</span>
-            </h3>
+      {/* Merged Dashboard Sections */}
+      {mergedDashboardData.map((section, idx) => (
+        <div key={idx}>
+          <h2 className="text-2xl font-bold pt-6">
+            {section.section.includes('Money Funnel') && '💰 '}
+            {section.section.includes('Scale Ads') && '☑️ '}
+            {section.section.includes('Unit Economics') && '🍪 '}
+            {section.section.includes('Cost Leakage') && '🔴 '}
+            {section.section.includes('Money at Risk') && '🟡 '}
+            {section.section}
+          </h2>
+          <div className="grid grid-cols-4 gap-4 w-full">
+            {section.cards.map((card, cardIdx) => (
+              <Card 
+                key={cardIdx} 
+                title={card?.title || 'N/A'} 
+                value={card?.value} 
+                formula={card?.formula}
+                decision={card?.decision}
+                decisionColor={card?.decisionColor}
+                subtitle={card?.subtitle}
+              />
+            ))}
           </div>
           
-          {/* Extract Shiprocket metrics */}
-          {(() => {
-            const shiprocketSummary = shiprocketData.summary || [];
-            
-            // Available metrics (with real data)
-            const availableMetrics = shiprocketSummary.filter(card => 
-              ['Revenue', 'Delivered Orders', 'Ad Spend', 'Shipping Charges', 'RTO Charges', 'Business Expenses', 'Net Profit', 'Net Profit Margin', 'ROAS', 'POAS', 'AOV', 'CPP'].includes(card.title) && 
-              card.value !== '--'
-            );
-            
-            // Unavailable metrics (COGS related)
-            const unavailableMetrics = shiprocketSummary.filter(card => 
-              ['COGS', 'Gross Profit', 'Gross Profit Margin'].includes(card.title) || 
-              card.value === '--'
-            );
-            
-            return (
-              <>
-                {/* Available Metrics */}
-                {availableMetrics.length > 0 && (
-                  <div className="mb-4">
-                    <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-3">
-                      {availableMetrics.map(({ title, value, formula }) => (
-                        <Card key={title} title={title} value={value} formula={formula} />
-                      ))}
-                    </div>
+          {/* Product Profitability Table - Show after Unit Economics */}
+          {section.section.includes('Unit Economics') && (
+            <div className="mt-6">
+              <h2 className="text-2xl font-bold mb-4">🍀 Product Profitability</h2>
+              <div className="bg-[#161616] rounded-xl p-6">
+                <div className="flex items-center justify-between mb-4">
+                  <div className="space-x-2">
+                    {["best", "least"].map((type) => (
+                      <button
+                        key={type}
+                        onClick={() => setProductView(type)}
+                        className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors ${productView === type
+                            ? "bg-[#12EB8E] text-[#0D1D1E] font-bold"
+                            : "bg-[#0D1D1E] text-gray-400 hover:bg-[#1a2a2b]"
+                          }`}
+                      >
+                        {type === "best" ? "Best Selling" : "Least Selling"}
+                      </button>
+                    ))}
                   </div>
-                )}
-                
-                {/* Unavailable Metrics */}
-                {unavailableMetrics.length > 0 && (
-                  <div>
-                    <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
-                      {unavailableMetrics.map(({ title, value, formula }) => (
-                        <Card key={title} title={title} value={value} formula={formula} />
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </>
-            );
-          })()}
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-white">
+                    <thead className="border-b border-gray-800">
+                      <tr className="text-gray-400 text-sm">
+                        <th className="py-3 px-4 font-medium">Product</th>
+                        <th className="py-3 px-4 font-medium text-center">Delivered Qty</th>
+                        <th className="py-3 px-4 font-medium text-right">Revenue</th>
+                        <th className="py-3 px-4 font-medium text-right">COGS</th>
+                        <th className="py-3 px-4 font-medium text-right">Product Profit</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(productView === "best" ? bestSelling : leastSelling).map(
+                        (product, idx) => (
+                          <tr
+                            key={product.id || idx}
+                            className="border-b border-gray-800 hover:bg-[#1a1a1a] transition-colors"
+                          >
+                            <td className="py-4 px-4 text-white">{product.name}</td>
+                            <td className="py-4 px-4 text-gray-300 text-center">{product.sales}</td>
+                            <td className="py-4 px-4 text-white text-right">{product.total}</td>
+                            <td className="py-4 px-4 text-gray-300 text-right">₹{(product.cogs || 0).toLocaleString('en-IN', { maximumFractionDigits: 0 })}</td>
+                            <td className="py-4 px-4 text-[#12EB8E] font-semibold text-right">₹{(product.netProfit || 0).toLocaleString('en-IN', { maximumFractionDigits: 0 })}</td>
+                          </tr>
+                        )
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          )}
         </div>
-      ) : null}
+      ))}
 
       <div className="bg-[#00131C] rounded-2xl p-6">
         <h3 className="text-xl font-bold text-white mb-4">Performance</h3>
@@ -791,85 +921,9 @@ const Dashboard = () => {
         </div>
       </div>
 
-      <h2 className="text-2xl font-bold pt-6">Marketing</h2>
-      <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-4 w-full">
-        {marketingCards.map(({ title, value, formula }) => (
-          <Card key={title} title={title} value={value} formula={formula} />
-        ))}
-      </div>
-
-      <div className="bg-[#00131C] rounded-2xl p-6">
-        <h3 className="text-xl font-bold text-white mb-4">
-          Marketing Performance
-        </h3>
-        <div className="h-80 w-full">
-          <ResponsiveContainer width="100%" height="100%">
-            <ComposedChart
-              data={marketingChart}
-              margin={{ top: 20, right: 40, bottom: 20, left: 20 }}
-            >
-              <XAxis
-                dataKey="name"
-                stroke="#4B5563"
-                tick={{ fill: "#9CA3AF" }}
-                tickLine={false}
-                axisLine={false}
-              />
-              <YAxis
-                yAxisId="left"
-                stroke="#4B5563"
-                tick={{ fill: "#9CA3AF" }}
-                tickLine={false}
-                axisLine={false}
-              />
-              <YAxis
-                yAxisId="right"
-                orientation="right"
-                stroke="#4B5563"
-                tick={{ fill: "#9CA3AF" }}
-                tickLine={false}
-                axisLine={false}
-                tickFormatter={(v) => `${v.toFixed(2)}%`}
-              />
-              <Tooltip content={<MarketingTooltip />} />
-              <Bar
-                dataKey="spend"
-                name="Spend"
-                yAxisId="left"
-                barSize={8}
-                fill="#10B981"
-              />
-              <Bar
-                dataKey="reach"
-                name="Reach"
-                yAxisId="left"
-                barSize={8}
-                fill="#6366F1"
-              />
-              <Bar
-                dataKey="linkClicks"
-                name="Link Clicks"
-                yAxisId="left"
-                barSize={8}
-                fill="#F59E0B"
-              />
-              <Line
-                type="monotone"
-                dataKey="roas"
-                name="ROAS"
-                yAxisId="right"
-                dot={false}
-                strokeWidth={2}
-                stroke="#FBBF24"
-              />
-            </ComposedChart>
-          </ResponsiveContainer>
-        </div>
-      </div>
-
       <div className="pb-6">
         <h2 className="text-2xl font-bold mb-4 pt-6">📊 Business Insights</h2>
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-4 w-full">
+        <div className="grid grid-cols-4 gap-4 w-full">
           {websiteOverview.map(({ title, value, formula }) => (
             <Card key={title} title={title} value={value} formula={formula} />
           ))}
@@ -902,6 +956,8 @@ const Dashboard = () => {
                   <th className="py-2 px-2">Product Name</th>
                   <th className="py-2 px-2">Orders</th>
                   <th className="py-2 px-2">Total Sales</th>
+                  <th className="py-2 px-2">COGS</th>
+                  <th className="py-2 px-2">Net Profit</th>
                 </tr>
               </thead>
               <tbody>
@@ -915,6 +971,8 @@ const Dashboard = () => {
                       <td className="py-3 px-2">{product.name}</td>
                       <td className="py-3 px-2">{product.sales}</td>
                       <td className="py-3 px-2">{product.total}</td>
+                      <td className="py-3 px-2">₹{(product.cogs || 0).toLocaleString('en-IN', { maximumFractionDigits: 0 })}</td>
+                      <td className="py-3 px-2">₹{(product.netProfit || 0).toLocaleString('en-IN', { maximumFractionDigits: 0 })}</td>
                     </tr>
                   )
                 )}
@@ -976,7 +1034,7 @@ const Dashboard = () => {
 
 
       <h2 className="text-2xl font-bold pt-6">Shipping</h2>
-      <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-4 w-full">
+      <div className="grid grid-cols-4 gap-4 w-full">
         {shippingCards.map(({ title, value, formula }) => (
           <Card key={title} title={title} value={value} formula={formula} />
         ))}

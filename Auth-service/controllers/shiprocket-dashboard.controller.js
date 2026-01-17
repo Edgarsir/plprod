@@ -352,6 +352,7 @@ function calculateMetrics(shiprocketData, metaInsights, businessExpenses) {
     { title: 'Revenue', value: `₹${revenue.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`, formula: 'Total revenue from delivered orders' },
     { title: 'Net Profit', value: `₹${netProfit.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`, formula: 'Revenue - Business Expenses - Ad Spend - Shipping Cost' },
     { title: 'Net Profit Margin', value: `${netProfitMargin.toFixed(2)}%`, formula: '(Net Profit / Revenue) × 100' },
+    { title: 'Net Profit Per Order', value: `₹${deliveredCount > 0 ? (netProfit / deliveredCount).toLocaleString('en-IN', { maximumFractionDigits: 0 }) : '0'}`, formula: 'Net Profit / Delivered Orders' },
     
     // Ad Spend & Business Expenses
     { title: 'Ad Spend', value: `₹${adSpend.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`, formula: 'Total from Meta API' },
@@ -359,6 +360,7 @@ function calculateMetrics(shiprocketData, metaInsights, businessExpenses) {
     
     // Shipping Costs
     { title: 'Shipping Charges', value: `₹${shippingCharges.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`, formula: 'SUM(freight_charges) from Shiprocket' },
+    { title: 'Shipping Per Order', value: `₹${deliveredCount > 0 ? (shippingCharges / deliveredCount).toLocaleString('en-IN', { maximumFractionDigits: 0 }) : '0'}`, formula: 'Shipping Charges / Delivered Orders' },
     { title: 'RTO Charges', value: `₹${rtoCharges.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`, formula: 'SUM(freight_charges) from RTO orders' },
     
     // Order Counts
