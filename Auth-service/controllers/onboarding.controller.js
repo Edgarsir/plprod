@@ -10,10 +10,13 @@ const { getCache, setCache, deleteCache } = require('../config/redis.config');
 
 class OnboardingController {
   /**
-   * Get Current Onboarding Step
-   * 
+   * Get Current Onboarding Step.
+   * Retrieves the current progress of the user's onboarding process.
+   *
    * @route GET /api/onboard/step
    * @access Protected
+   * @param {object} req - Express request object.
+   * @param {object} res - Express response object.
    */
   async getCurrentStep(req, res) {
     try {
@@ -36,10 +39,14 @@ class OnboardingController {
   }
 
   /**
-   * Update Onboarding Step
-   * 
+   * Update Onboarding Step.
+   * Saves the user's progress and data for a specific onboarding step.
+   * Ensures data persistence and invalidates cache.
+   *
    * @route POST /api/onboard/step
    * @access Protected
+   * @param {object} req - Express request (body: { step, data }).
+   * @param {object} res - Express response.
    */
   async updateStep(req, res) {
     try {
@@ -76,10 +83,14 @@ class OnboardingController {
   }
 
   /**
-   * Complete Onboarding
-   * 
+   * Complete Onboarding.
+   * Marks the onboarding process as finished for the user.
+   * Invalidates cache to reflect completion status immediately.
+   *
    * @route POST /api/onboard/complete
    * @access Protected
+   * @param {object} req - Express request.
+   * @param {object} res - Express response.
    */
   async completeOnboarding(req, res) {
     try {
@@ -108,10 +119,14 @@ class OnboardingController {
   }
 
   /**
-   * Get Onboarding Data
-   * 
+   * Get Onboarding Data.
+   * Retrieves all data collected during the onboarding process.
+   * Uses Redis caching to improve performance for frequent access.
+   *
    * @route GET /api/onboard/data
    * @access Protected
+   * @param {object} req - Express request.
+   * @param {object} res - Express response.
    */
   async getOnboardingData(req, res) {
     try {
@@ -143,10 +158,14 @@ class OnboardingController {
   }
 
   /**
-   * Save product costs
-   * 
+   * Save product costs.
+   * Updates manufacturing costs for specific products in DynamoDB.
+   * Used when user manually enters Cost of Goods Sold during onboarding.
+   *
    * @route POST /api/onboard/modifyprice
    * @access Protected
+   * @param {object} req - Express request (body: array of { productId, cost }).
+   * @param {object} res - Express response.
    */
   async modifyPrice(req, res) {
     try {
@@ -163,7 +182,7 @@ class OnboardingController {
 
       for (const update of updates) {
         console.log(`   Product ${update.productId}: ₹${update.cost}`);
-        
+
         const command = new UpdateCommand({
           TableName: productsTable,
           Key: {
@@ -190,26 +209,29 @@ class OnboardingController {
 
     } catch (error) {
       console.error('❌ Modify price error:', error.message);
-      res.status(500).json({ 
+      res.status(500).json({
         error: 'Failed to save product costs',
-        message: error.message 
+        message: error.message
       });
     }
   }
 
   /**
-   * Background sync of orders and customers (last 3 months only)
-   * 
+   * Background sync of orders and customers.
+   * Triggers the comprehensive background sync service.
+   *
    * @route POST /api/onboard/background-sync
    * @access Protected
+   * @param {object} req - Express request.
+   * @param {object} res - Express response.
    */
   async backgroundSync(req, res) {
     try {
       const userId = req.user.userId;
-      
+
       console.log(`\n🔄 Starting onboarding background sync for user: ${userId}`);
       console.log(`   📅 Fetching last 3 months of data only`);
-      
+
       // Send immediate response so user doesn't wait
       res.json({
         success: true,
@@ -219,7 +241,7 @@ class OnboardingController {
       // Get Shopify connection
       const { GetCommand } = require('@aws-sdk/lib-dynamodb');
       const { dynamoDB } = require('../config/aws.config');
-      
+
       const command = new GetCommand({
         TableName: process.env.SHOPIFY_CONNECTIONS_TABLE || 'shopify_connections',
         Key: { userId }
@@ -233,99 +255,14 @@ class OnboardingController {
       }
 
       const { shopUrl, accessToken } = result.Item;
-      
-      // Calculate date 3 months ago
-      const threeMonthsAgo = new Date();
-      threeMonthsAgo.setMonth(threeMonthsAgo.getMonth() - 3);
-      const createdAtMin = threeMonthsAgo.toISOString();
 
-      console.log(`   📅 Syncing data from: ${createdAtMin} to now`);
+      console.log(`   ✅ Connection found: ${shopUrl}`);
+      console.log(`   🚀 Triggering unified background sync service...`);
 
-      // Sync orders and customers in background (3 months only)
-      const axios = require('axios');
-      
-      // Fetch orders (last 3 months)
-      console.log(`📦 Fetching orders from last 3 months...`);
-      const ordersResponse = await axios.get(
-        `https://${shopUrl}/admin/api/2024-10/orders.json`,
-        {
-          headers: { 'X-Shopify-Access-Token': accessToken },
-          params: { 
-            limit: 250,
-            created_at_min: createdAtMin,
-            status: 'any'
-          }
-        }
-      );
+      // Use the proper service for full history sync
+      // This handles pagination, rate limiting, and status updates correctly
+      await shopifyBackgroundSync.startBackgroundSync(userId, shopUrl, accessToken);
 
-      // Fetch customers (last 3 months)
-      console.log(`👥 Fetching customers from last 3 months...`);
-      const customersResponse = await axios.get(
-        `https://${shopUrl}/admin/api/2024-10/customers.json`,
-        {
-          headers: { 'X-Shopify-Access-Token': accessToken },
-          params: { 
-            limit: 250,
-            created_at_min: createdAtMin
-          }
-        }
-      );
-
-      const orders = ordersResponse.data.orders || [];
-      const customers = customersResponse.data.customers || [];
-
-      console.log(`✅ Fetched ${orders.length} orders and ${customers.length} customers (last 3 months)`);
-
-      // Store orders in DynamoDB
-      const { PutCommand } = require('@aws-sdk/lib-dynamodb');
-      const ordersTable = process.env.SHOPIFY_ORDERS_TABLE || 'shopify_orders';
-      const customersTable = process.env.SHOPIFY_CUSTOMERS_TABLE || 'shopify_customers';
-
-      console.log(`💾 Storing orders in ${ordersTable}...`);
-      for (const order of orders) {
-        const orderCommand = new PutCommand({
-          TableName: ordersTable,
-          Item: {
-            userId,
-            orderId: order.id.toString(),
-            orderNumber: order.order_number,
-            email: order.email,
-            totalPrice: order.total_price,
-            currency: order.currency,
-            financialStatus: order.financial_status,
-            fulfillmentStatus: order.fulfillment_status,
-            createdAt: order.created_at,
-            lineItems: order.line_items,
-            customer: order.customer,
-            shippingAddress: order.shipping_address,
-            syncedAt: new Date().toISOString()
-          }
-        });
-        await dynamoDB.send(orderCommand);
-      }
-
-      console.log(`💾 Storing customers in ${customersTable}...`);
-      for (const customer of customers) {
-        const customerCommand = new PutCommand({
-          TableName: customersTable,
-          Item: {
-            userId,
-            customerId: customer.id.toString(),
-            email: customer.email,
-            firstName: customer.first_name,
-            lastName: customer.last_name,
-            ordersCount: customer.orders_count,
-            totalSpent: customer.total_spent,
-            createdAt: customer.created_at,
-            updatedAt: customer.updated_at,
-            syncedAt: new Date().toISOString()
-          }
-        });
-        await dynamoDB.send(customerCommand);
-      }
-
-      console.log(`✅ Stored ${orders.length} orders and ${customers.length} customers`);
-      console.log(`✅ Onboarding background sync completed for user: ${userId} (last 3 months only)\n`);
 
     } catch (error) {
       console.error('❌ Onboarding background sync error:', error.message);
@@ -334,29 +271,33 @@ class OnboardingController {
   }
 
   /**
-   * Fetch products from Shopify
-   * 
+   * Fetch products from Shopify.
+   * Retrieves products from user's Shopify store and caches them.
+   * Used to populate the product selection list for COGS entry.
+   *
    * @route GET /api/onboard/fetchproduct
    * @access Protected
+   * @param {object} req - Express request.
+   * @param {object} res - Express response.
    */
   async fetchProducts(req, res) {
     try {
       const userId = req.user.userId;
       const cacheKey = `products:${userId}`;
-      
+
       // Check cache first (5 minute TTL for products)
       const cachedProducts = await getCache(cacheKey);
       if (cachedProducts) {
         console.log(`⚡ Redis cache HIT: ${cacheKey} (${cachedProducts.count} products)`);
         return res.json(cachedProducts);
       }
-      
+
       console.log(`\n📦 Fetching Shopify products for user: ${userId}`);
 
       // Get Shopify connection from database
       const { GetCommand } = require('@aws-sdk/lib-dynamodb');
       const { dynamoDB } = require('../config/aws.config');
-      
+
       const command = new GetCommand({
         TableName: process.env.SHOPIFY_CONNECTIONS_TABLE || 'shopify_connections',
         Key: { userId }
@@ -366,7 +307,7 @@ class OnboardingController {
 
       if (!result.Item) {
         console.error(`❌ No Shopify connection found for user: ${userId}`);
-        return res.status(404).json({ 
+        return res.status(404).json({
           error: 'No Shopify connection found',
           message: 'Please connect your Shopify store first'
         });
@@ -378,7 +319,7 @@ class OnboardingController {
 
       if (!accessToken) {
         console.error(`❌ No access token in connection for user: ${userId}`);
-        return res.status(401).json({ 
+        return res.status(401).json({
           error: 'No access token found',
           message: 'Please reconnect your Shopify store'
         });
@@ -386,9 +327,9 @@ class OnboardingController {
 
       // Fetch products from Shopify
       const axios = require('axios');
-      
+
       console.log(`   📡 Calling Shopify API: https://${shopUrl}/admin/api/2024-10/products.json`);
-      
+
       const response = await axios.get(
         `https://${shopUrl}/admin/api/2024-10/products.json`,
         {
@@ -447,7 +388,7 @@ class OnboardingController {
     } catch (error) {
       console.error('❌ Fetch products error:', error.message);
       console.error('❌ Error stack:', error.stack);
-      
+
       // Detailed error logging
       if (error.response) {
         console.error('❌ Shopify API error response:', {
@@ -455,35 +396,38 @@ class OnboardingController {
           statusText: error.response.statusText,
           data: error.response.data
         });
-        
-        return res.status(error.response.status).json({ 
+
+        return res.status(error.response.status).json({
           error: 'Shopify API error',
           message: error.response.data?.errors || error.message,
           details: error.response.data
         });
       }
-      
-      res.status(500).json({ 
+
+      res.status(500).json({
         error: 'Failed to fetch products',
-        message: error.message 
+        message: error.message
       });
     }
   }
 
   /**
-   * Proxy to get Shopify access token from external service
-   * 
+   * Proxy to get Shopify access token from external service.
+   * Securely exchanges shop parameters for an access token via a proxy.
+   *
    * @route GET /api/onboard/proxy/token
    * @access Protected
+   * @param {object} req - Express request (query: { shop, password }).
+   * @param {object} res - Express response.
    */
   async getProxyToken(req, res) {
     try {
       const { shop, password } = req.query;
 
       if (!shop || !password) {
-        return res.status(400).json({ 
+        return res.status(400).json({
           error: 'Missing required parameters',
-          message: 'shop and password are required' 
+          message: 'shop and password are required'
         });
       }
 
@@ -497,7 +441,7 @@ class OnboardingController {
 
       if (proxyResponse.data && proxyResponse.data.accessToken) {
         console.log(`✅ Access token received for shop: ${shop}`);
-        
+
         res.json({
           success: true,
           accessToken: proxyResponse.data.accessToken,
@@ -505,33 +449,36 @@ class OnboardingController {
         });
       } else {
         console.error(`❌ No access token in response for shop: ${shop}`);
-        res.status(400).json({ 
+        res.status(400).json({
           error: 'Failed to get access token',
           message: 'External service did not return an access token'
         });
       }
     } catch (error) {
       console.error('Proxy token error:', error.message);
-      
+
       if (error.response) {
-        return res.status(error.response.status).json({ 
+        return res.status(error.response.status).json({
           error: 'External service error',
           message: error.response.data?.message || error.message
         });
       }
-      
-      res.status(500).json({ 
+
+      res.status(500).json({
         error: 'Failed to fetch token',
-        message: error.message 
+        message: error.message
       });
     }
   }
 
   /**
-   * Connect Shipping Platform (Step 5)
-   * 
+   * Connect Shipping Platform (Step 5).
+   * Verifies credentials and establishes connection with shipping providers (Shiprocket).
+   *
    * @route POST /api/onboard/step5
    * @access Protected
+   * @param {object} req - Express request (body: credentials).
+   * @param {object} res - Express response.
    */
   async connectShipping(req, res) {
     try {
@@ -542,28 +489,28 @@ class OnboardingController {
 
       // Call shipping controller directly instead of HTTP request
       const shippingController = require('./shipping.controller');
-      
+
       // Create a mock request object for the shipping controller
       const mockReq = {
         user: { userId },
         body: { platform, email, password, access_token, secret_key }
       };
-      
+
       // Create a mock response object
       let responseData = null;
       let statusCode = 200;
-      
+
       const mockRes = {
         json: (data) => { responseData = data; },
-        status: (code) => { 
-          statusCode = code; 
+        status: (code) => {
+          statusCode = code;
           return { json: (data) => { responseData = data; } };
         }
       };
-      
+
       // Call the shipping controller directly
       await shippingController.connectPlatform(mockReq, mockRes);
-      
+
       // Check if the connection was successful
       if (statusCode !== 200 || !responseData?.success) {
         throw new Error(responseData?.message || 'Connection failed');
@@ -579,26 +526,28 @@ class OnboardingController {
 
     } catch (error) {
       console.error('❌ Step 5 shipping connection error:', error.message);
-      res.status(500).json({ 
+      res.status(500).json({
         error: 'Failed to connect shipping platform',
-        message: error.message 
+        message: error.message
       });
     }
   }
 
   /**
-   * Manual Sync - Trigger background sync
-   * Called when user clicks "Sync Now" button on dashboard
-   * 
+   * Manual Sync - Trigger background sync.
+   * Allows user to manually restart the data synchronization process.
+   *
    * @route POST /api/onboard/manual-sync
    * @access Protected
+   * @param {object} req - Express request.
+   * @param {object} res - Express response.
    */
   async manualSync(req, res) {
     try {
       const userId = req.user.userId;
-      
+
       console.log(`\n🔄 Manual sync triggered for user: ${userId}`);
-      
+
       // Check if sync is already in progress
       const currentStatus = await shopifyBackgroundSync.getSyncStatus(userId);
       if (currentStatus && currentStatus.status === 'in_progress') {
@@ -608,11 +557,11 @@ class OnboardingController {
           status: currentStatus
         });
       }
-      
+
       // Get Shopify connection
       const { GetCommand } = require('@aws-sdk/lib-dynamodb');
       const { dynamoDB } = require('../config/aws.config');
-      
+
       const command = new GetCommand({
         TableName: process.env.SHOPIFY_CONNECTIONS_TABLE || 'shopify_connections',
         Key: { userId }
@@ -628,10 +577,10 @@ class OnboardingController {
       }
 
       const { shopUrl, accessToken } = result.Item;
-      
+
       // Start background sync
       await shopifyBackgroundSync.startBackgroundSync(userId, shopUrl, accessToken);
-      
+
       // Return immediately with initial status
       res.json({
         success: true,
@@ -642,7 +591,7 @@ class OnboardingController {
           message: 'Starting manual sync...'
         }
       });
-      
+
     } catch (error) {
       console.error('Manual sync error:', error);
       res.status(500).json({
@@ -654,17 +603,20 @@ class OnboardingController {
   }
 
   /**
-   * Get Sync Status - Check progress of ongoing sync
-   * 
+   * Get Sync Status - Check progress of ongoing sync.
+   * Returns real-time status details (processed orders, current stage).
+   *
    * @route GET /api/onboard/sync-status
    * @access Protected
+   * @param {object} req - Express request.
+   * @param {object} res - Express response.
    */
   async getSyncStatus(req, res) {
     try {
       const userId = req.user.userId;
-      
+
       const status = await shopifyBackgroundSync.getSyncStatus(userId);
-      
+
       if (!status) {
         return res.json({
           success: true,
@@ -674,12 +626,12 @@ class OnboardingController {
           }
         });
       }
-      
+
       res.json({
         success: true,
         status
       });
-      
+
     } catch (error) {
       console.error('Get sync status error:', error);
       res.status(500).json({
@@ -691,19 +643,21 @@ class OnboardingController {
   }
 
   /**
-   * Check if Shopify data sync is complete
-   * Used by dashboard to show sync status messages
-   * 
+   * Check if Shopify data sync is complete.
+   * Returns simple boolean status for frontend checks.
+   *
    * @route GET /api/onboard/data-ready
    * @access Protected
+   * @param {object} req - Express request.
+   * @param {object} res - Express response.
    */
   async isDataReady(req, res) {
     try {
       const userId = req.user.userId;
-      
+
       // Check if data sync is complete
       const isReady = await shopifyBackgroundSync.isDataSynced(userId);
-      
+
       if (isReady) {
         res.json({
           success: true,
@@ -713,7 +667,7 @@ class OnboardingController {
       } else {
         // Get current sync status for progress info
         const syncStatus = await shopifyBackgroundSync.getSyncStatus(userId);
-        
+
         res.json({
           success: true,
           dataReady: false,
@@ -724,7 +678,7 @@ class OnboardingController {
           }
         });
       }
-      
+
     } catch (error) {
       console.error('Check data ready error:', error);
       res.status(500).json({

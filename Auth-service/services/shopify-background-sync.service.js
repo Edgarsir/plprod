@@ -21,7 +21,8 @@ const SYNC_STATUS_TABLE = process.env.SYNC_STATUS_TABLE || 'sync_status';
 const SHOPIFY_API_VERSION = '2024-10';
 
 // Rate limiting: Only delay if we need multiple pages
-const RATE_LIMIT_DELAY = 30000; // 30 seconds (reduced from 2 minutes for faster sync)
+// Rate limiting: Safe delay between requests
+const RATE_LIMIT_DELAY = 1000; // 1 second (Shopify allows 2 requests/sec bucket)
 
 class ShopifyBackgroundSyncService {
   constructor() {
@@ -31,21 +32,24 @@ class ShopifyBackgroundSyncService {
 
   /**
    * Start background sync when user connects Shopify (ONBOARDING)
-   * This runs immediately after Shopify connection is established
-   * Fetches only last 3 months of orders
+   * This runs immediately after Shopify connection is established.
+   * Fetches FULL HISTORY of orders in the background.
+   *
+   * @param {string} userId - The unique identifier of the user.
+   * @param {string} shopUrl - The Shopify store URL.
+   * @param {string} accessToken - The Shopify API access token.
+   * @returns {Promise<object>} Initial status object indicating sync has started.
    */
   async startBackgroundSync(userId, shopUrl, accessToken) {
     console.log(`\n🚀 Starting ONBOARDING sync for user: ${userId}`);
     console.log(`   Shop: ${shopUrl}`);
-    console.log(`   📅 Fetching last 3 months of orders only`);
-    
-    // Calculate 3 months ago date
-    const threeMonthsAgo = new Date();
-    threeMonthsAgo.setMonth(threeMonthsAgo.getMonth() - 3);
-    const createdAtMin = threeMonthsAgo.toISOString();
-    
-    console.log(`   📅 Date filter: ${createdAtMin} to now`);
-    
+    console.log(`   📅 Fetching FULL HISTORY of orders`);
+
+    // No date filter = fetch all time
+    const createdAtMin = null;
+
+    console.log(`   📅 Date filter: All time`);
+
     // Initialize sync status
     await this.updateSyncStatus(userId, {
       status: 'starting',
@@ -54,8 +58,8 @@ class ShopifyBackgroundSyncService {
       processedOrders: 0,
       currentPage: 0,
       syncType: 'onboarding',
-      dateFilter: createdAtMin,
-      message: 'Initializing Shopify onboarding sync (last 3 months)...',
+      dateFilter: 'all_time',
+      message: 'Initializing Shopify onboarding sync (Full History)...',
       startedAt: new Date().toISOString()
     });
 
@@ -72,12 +76,15 @@ class ShopifyBackgroundSyncService {
   }
 
   /**
-   * Perform the actual background sync with rate limiting
+   * Perform the actual background sync with rate limiting and pagination.
+   * Handles both 'onboarding' (full history) and 'daily' (incremental) syncs.
+   * respecting Shopify's rate limits by adding delays between requests.
+   *
    * @param {string} userId - User ID
    * @param {string} shopUrl - Shopify shop URL
    * @param {string} accessToken - Shopify access token
-   * @param {string} createdAtMin - Optional date filter (ISO string)
-   * @param {string} syncType - 'onboarding' or 'daily'
+   * @param {string} createdAtMin - Optional date filter (ISO string) to fetch orders created after this date.
+   * @param {string} syncType - 'onboarding' (full sync) or 'daily' (incremental sync).
    */
   async performBackgroundSync(userId, shopUrl, accessToken, createdAtMin = null, syncType = 'onboarding') {
     try {
@@ -85,7 +92,7 @@ class ShopifyBackgroundSyncService {
       if (createdAtMin) {
         console.log(`   📅 Date filter: Orders from ${createdAtMin}`);
       }
-      
+
       // Step 1: Get total order count first
       await this.updateSyncStatus(userId, {
         status: 'in_progress',
@@ -113,7 +120,7 @@ class ShopifyBackgroundSyncService {
       let processedOrders = 0;
       let currentPage = 1;
       let hasMorePages = true;
-      
+
       // Build initial URL with date filter if provided
       let nextPageUrl = `https://${shopUrl}/admin/api/${SHOPIFY_API_VERSION}/orders.json?limit=250&status=any`;
       if (createdAtMin) {
@@ -122,7 +129,7 @@ class ShopifyBackgroundSyncService {
 
       while (hasMorePages) {
         console.log(`\n📦 Fetching page ${currentPage} (${processedOrders}/${totalCount} orders processed)`);
-        
+
         // Update status before each request
         await this.updateSyncStatus(userId, {
           status: 'in_progress',
@@ -173,9 +180,9 @@ class ShopifyBackgroundSyncService {
             break;
           }
 
-          // Rate limiting: Wait 2 minutes before next request
-          console.log(`   ⏳ Waiting 2 minutes before next request (Shopify rate limit protection)...`);
-          
+          // Rate limiting: Wait for delay
+          console.log(`   ⏳ Waiting ${RATE_LIMIT_DELAY}ms before next request...`);
+
           await this.updateSyncStatus(userId, {
             status: 'in_progress',
             stage: 'waiting',
@@ -184,19 +191,19 @@ class ShopifyBackgroundSyncService {
             currentPage: currentPage,
             syncType: syncType,
             dateFilter: createdAtMin,
-            message: `Waiting 2 minutes before fetching page ${currentPage + 1}... (Rate limit protection)`
+            message: `Waiting ${RATE_LIMIT_DELAY}ms before fetching page ${currentPage + 1}...`
           });
 
           // Wait 2 minutes
           await new Promise(resolve => setTimeout(resolve, RATE_LIMIT_DELAY));
-          
+
           currentPage++;
 
         } catch (requestError) {
           // Handle rate limit errors
           if (requestError.response?.status === 429) {
             console.log(`   ⚠️  Rate limit hit on page ${currentPage}, waiting 5 minutes...`);
-            
+
             await this.updateSyncStatus(userId, {
               status: 'in_progress',
               stage: 'rate_limited',
@@ -210,13 +217,13 @@ class ShopifyBackgroundSyncService {
 
             // Wait 5 minutes for rate limit reset
             await new Promise(resolve => setTimeout(resolve, 300000));
-            
+
             // Don't increment page, retry the same page
             continue;
           } else {
             // Other errors, log and continue
             console.error(`   ❌ Error fetching page ${currentPage}:`, requestError.message);
-            
+
             // Try to continue with next page
             currentPage++;
             if (currentPage > 100) { // Safety limit
@@ -229,7 +236,7 @@ class ShopifyBackgroundSyncService {
 
       // Step 3: Mark sync as completed and update last sync timestamp
       const completedAt = new Date().toISOString();
-      
+
       await this.updateSyncStatus(userId, {
         status: 'completed',
         stage: 'finished',
@@ -253,7 +260,7 @@ class ShopifyBackgroundSyncService {
 
     } catch (error) {
       console.error(`❌ ${syncType} sync failed for user ${userId}:`, error.message);
-      
+
       await this.updateSyncStatus(userId, {
         status: 'error',
         stage: 'failed',
@@ -262,25 +269,28 @@ class ShopifyBackgroundSyncService {
         message: `${syncType} sync failed: ${error.message}`,
         errorAt: new Date().toISOString()
       });
-      
+
       throw error;
     }
   }
 
   /**
-   * Get total order count from Shopify (for progress tracking)
+   * Get total order count from Shopify (for progress tracking).
+   * Used to estimate the total number of orders to be synced.
+   *
    * @param {string} shopUrl - Shopify shop URL
    * @param {string} accessToken - Shopify access token
-   * @param {string} createdAtMin - Optional date filter
+   * @param {string} createdAtMin - Optional date filter to count orders after this date.
+   * @returns {Promise<number>} Total count of orders matching criteria.
    */
   async getTotalOrderCount(shopUrl, accessToken, createdAtMin = null) {
     try {
       let countUrl = `https://${shopUrl}/admin/api/${SHOPIFY_API_VERSION}/orders/count.json?status=any`;
-      
+
       if (createdAtMin) {
         countUrl += `&created_at_min=${encodeURIComponent(createdAtMin)}`;
       }
-      
+
       const response = await axios.get(countUrl, {
         headers: {
           'X-Shopify-Access-Token': accessToken
@@ -296,11 +306,18 @@ class ShopifyBackgroundSyncService {
   }
 
   /**
-   * Store a batch of orders in DynamoDB
+   * Store a batch of orders in DynamoDB.
+   * Transforms raw Shopify order data into the application's schema and saves each order.
+   * Handles duplicates by overwriting existing records with detailed key mapping.
+   *
+   * @param {string} userId - The unique identifier of the user.
+   * @param {string} shopUrl - The Shopify store URL.
+   * @param {Array} orders - Array of Shopify order objects to store.
+   * @returns {Promise<void>}
    */
   async storeOrdersBatch(userId, shopUrl, orders) {
     const syncTime = new Date().toISOString();
-    
+
     // Store orders one by one (more reliable than batch write)
     for (const order of orders) {
       try {
@@ -314,26 +331,39 @@ class ShopifyBackgroundSyncService {
             syncedAt: syncTime,
             createdAt: order.created_at,
             updatedAt: order.updated_at,
-            
+
             // Extract key fields for easy querying
             orderNumber: order.order_number,
             totalPrice: parseFloat(order.total_price || 0),
             subtotalPrice: parseFloat(order.subtotal_price || 0),
             totalTax: parseFloat(order.total_tax || 0),
             totalDiscounts: parseFloat(order.total_discounts || 0),
+            totalShipping: parseFloat(order.total_shipping_price_set?.shop_money?.amount || 0),
             currency: order.currency,
-            
+
+            // Current values (after refunds/adjustments) - used for "Total Sales" calculation
+            currentSubtotalPrice: parseFloat(order.current_subtotal_price || order.subtotal_price || 0),
+            currentTotalTax: parseFloat(order.current_total_tax || order.total_tax || 0),
+            currentTotalPrice: parseFloat(order.current_total_price || order.total_price || 0),
+            currentTotalDiscounts: parseFloat(order.current_total_discounts || order.total_discounts || 0),
+
+            // Refund information
+            refunds: order.refunds || [],
+            totalRefunded: order.refunds ? order.refunds.reduce((sum, r) => {
+              return sum + parseFloat(r.transactions?.reduce((s, t) => s + parseFloat(t.amount || 0), 0) || 0);
+            }, 0) : 0,
+
             // Customer info
             customerId: order.customer?.id?.toString() || null,
             customerEmail: order.customer?.email || null,
-            
+
             // Status fields
             financialStatus: order.financial_status || null,
             fulfillmentStatus: order.fulfillment_status || null,
-            
+
             // Line items
             lineItems: order.line_items || [],
-            
+
             // Addresses
             shippingAddress: order.shipping_address || null,
             billingAddress: order.billing_address || null
@@ -349,7 +379,12 @@ class ShopifyBackgroundSyncService {
   }
 
   /**
-   * Update sync status in both memory and database
+   * Update sync status in both memory (for real-time polling) and database (for persistence).
+   * Keeps track of progress, current page, and total orders.
+   *
+   * @param {string} userId - The unique identifier of the user.
+   * @param {object} status - Status object containing progress details.
+   * @returns {Promise<void>}
    */
   async updateSyncStatus(userId, status) {
     const fullStatus = {
@@ -367,7 +402,7 @@ class ShopifyBackgroundSyncService {
         TableName: SYNC_STATUS_TABLE,
         Item: fullStatus
       });
-      
+
       await dynamoDB.send(command);
     } catch (error) {
       console.error(`Error updating sync status in DB:`, error.message);
@@ -376,7 +411,11 @@ class ShopifyBackgroundSyncService {
   }
 
   /**
-   * Get current sync status for a user
+   * Get current sync status for a user.
+   * Checks in-memory cache first, then falls back to DynamoDB.
+   *
+   * @param {string} userId - The unique identifier of the user.
+   * @returns {Promise<object|null>} Current sync status object or null.
    */
   async getSyncStatus(userId) {
     // Try in-memory first (fastest)
@@ -391,7 +430,7 @@ class ShopifyBackgroundSyncService {
         TableName: SYNC_STATUS_TABLE,
         Key: { userId }
       });
-      
+
       const result = await dynamoDB.send(command);
       return result.Item || null;
     } catch (error) {
@@ -442,7 +481,7 @@ class ShopifyBackgroundSyncService {
         TableName: CONNECTIONS_TABLE,
         Key: { userId }
       });
-      
+
       const result = await dynamoDB.send(command);
       return result.Item?.initialSyncCompleted === true;
     } catch (error) {
@@ -452,28 +491,32 @@ class ShopifyBackgroundSyncService {
   }
 
   /**
-   * Daily sync method for compatibility with sync scheduler
-   * Fetches only NEW and UPDATED orders since last sync
+   * Daily sync method for compatibility with sync scheduler.
+   * Fetches only NEW and UPDATED orders since the last successful sync.
+   * Used by the cron job or manual trigger to keep data up-to-date.
+   *
+   * @param {string} userId - The unique identifier of the user.
+   * @returns {Promise<object>} Result object success/error.
    */
   async dailySync(userId) {
     console.log(`\n🔄 Daily sync for user: ${userId}`);
-    
+
     try {
       // Get Shopify connection and last sync timestamp
       const command = new GetCommand({
         TableName: CONNECTIONS_TABLE,
         Key: { userId }
       });
-      
+
       const result = await dynamoDB.send(command);
-      
+
       if (!result.Item || !result.Item.accessToken) {
         console.log(`   ⚠️  No Shopify connection found for user: ${userId}`);
         return { success: false, error: 'No connection found' };
       }
-      
+
       const { shopUrl, accessToken, lastSyncAt } = result.Item;
-      
+
       // Calculate date filter for incremental sync
       let createdAtMin;
       if (lastSyncAt) {
@@ -489,10 +532,10 @@ class ShopifyBackgroundSyncService {
         createdAtMin = yesterday.toISOString();
         console.log(`   📅 Fallback sync: Orders from last 24 hours (${createdAtMin})`);
       }
-      
+
       // Start incremental sync
       await this.startIncrementalSync(userId, shopUrl, accessToken, createdAtMin);
-      
+
       return { success: true, message: 'Daily incremental sync started' };
     } catch (error) {
       console.error(`❌ Daily sync failed for user ${userId}:`, error.message);
@@ -501,14 +544,20 @@ class ShopifyBackgroundSyncService {
   }
 
   /**
-   * Start incremental sync for daily updates
-   * Fetches only new/updated orders since last sync
+   * Start incremental sync for daily updates.
+   * Fetches only new/updated orders since last sync date.
+   *
+   * @param {string} userId - User ID.
+   * @param {string} shopUrl - Shopify URL.
+   * @param {string} accessToken - Shopify Token.
+   * @param {string} createdAtMin - Date filtering start date (ISO).
+   * @returns {Promise<object>} Status of the started sync.
    */
   async startIncrementalSync(userId, shopUrl, accessToken, createdAtMin) {
     console.log(`\n🔄 Starting DAILY incremental sync for user: ${userId}`);
     console.log(`   Shop: ${shopUrl}`);
     console.log(`   📅 Fetching orders since: ${createdAtMin}`);
-    
+
     // Initialize sync status
     await this.updateSyncStatus(userId, {
       status: 'starting',
@@ -535,14 +584,21 @@ class ShopifyBackgroundSyncService {
   }
 
   /**
-   * Perform incremental sync (for daily updates)
-   * Fetches orders with both created_at_min AND updated_at_min filters
+   * Perform incremental sync (for daily updates).
+   * Fetches orders with both created_at_min AND updated_at_min filters separately
+   * to ensure no updates are missed.
+   *
+   * @param {string} userId - User ID.
+   * @param {string} shopUrl - Shopify URL.
+   * @param {string} accessToken - Shopify Token.
+   * @param {string} sinceDate - The date to sync from.
+   * @returns {Promise<void>}
    */
   async performIncrementalSync(userId, shopUrl, accessToken, sinceDate) {
     try {
       console.log(`📊 Starting daily incremental sync for user: ${userId}`);
       console.log(`   📅 Fetching orders created/updated since: ${sinceDate}`);
-      
+
       // Step 1: Get count of new/updated orders
       await this.updateSyncStatus(userId, {
         status: 'in_progress',
@@ -556,7 +612,7 @@ class ShopifyBackgroundSyncService {
       const createdCount = await this.getTotalOrderCount(shopUrl, accessToken, sinceDate);
       const updatedCount = await this.getUpdatedOrderCount(shopUrl, accessToken, sinceDate);
       const totalEstimate = Math.max(createdCount, updatedCount); // Use higher estimate
-      
+
       console.log(`   📊 Estimated orders to sync: ${totalEstimate} (${createdCount} new, ${updatedCount} updated)`);
 
       await this.updateSyncStatus(userId, {
@@ -572,18 +628,18 @@ class ShopifyBackgroundSyncService {
 
       // Step 2: Fetch new orders (created since last sync)
       let totalProcessed = 0;
-      
+
       console.log(`\n📦 Fetching NEW orders (created since ${sinceDate})...`);
       const newOrders = await this.fetchOrdersWithFilter(userId, shopUrl, accessToken, sinceDate, 'created_at_min');
       totalProcessed += newOrders;
-      
+
       console.log(`\n🔄 Fetching UPDATED orders (updated since ${sinceDate})...`);
       const updatedOrders = await this.fetchOrdersWithFilter(userId, shopUrl, accessToken, sinceDate, 'updated_at_min');
       totalProcessed += updatedOrders;
 
       // Step 3: Mark sync as completed
       const completedAt = new Date().toISOString();
-      
+
       await this.updateSyncStatus(userId, {
         status: 'completed',
         stage: 'finished',
@@ -605,7 +661,7 @@ class ShopifyBackgroundSyncService {
 
     } catch (error) {
       console.error(`❌ Daily incremental sync failed for user ${userId}:`, error.message);
-      
+
       await this.updateSyncStatus(userId, {
         status: 'error',
         stage: 'failed',
@@ -614,25 +670,33 @@ class ShopifyBackgroundSyncService {
         message: `Daily sync failed: ${error.message}`,
         errorAt: new Date().toISOString()
       });
-      
+
       throw error;
     }
   }
 
   /**
-   * Fetch orders with specific date filter (created_at_min or updated_at_min)
+   * Fetch orders with specific date filter (created_at_min or updated_at_min).
+   * Handles pagination and fetching.
+   *
+   * @param {string} userId - User ID.
+   * @param {string} shopUrl - Shopify URL.
+   * @param {string} accessToken - Shopify Token.
+   * @param {string} sinceDate - Date string.
+   * @param {string} filterType - Query param name ('created_at_min' or 'updated_at_min').
+   * @returns {Promise<number>} Number of processed orders.
    */
   async fetchOrdersWithFilter(userId, shopUrl, accessToken, sinceDate, filterType) {
     let processedOrders = 0;
     let currentPage = 1;
     let hasMorePages = true;
-    
+
     // Build URL with appropriate filter
     let nextPageUrl = `https://${shopUrl}/admin/api/${SHOPIFY_API_VERSION}/orders.json?limit=250&status=any&${filterType}=${encodeURIComponent(sinceDate)}`;
 
     while (hasMorePages) {
       console.log(`   📦 Fetching ${filterType} page ${currentPage}...`);
-      
+
       try {
         const response = await axios.get(nextPageUrl, {
           headers: {
@@ -671,7 +735,7 @@ class ShopifyBackgroundSyncService {
         // Short delay for daily sync (30 seconds instead of 2 minutes)
         console.log(`   ⏳ Waiting 30 seconds before next ${filterType} request...`);
         await new Promise(resolve => setTimeout(resolve, 30000));
-        
+
         currentPage++;
 
       } catch (error) {
@@ -684,12 +748,18 @@ class ShopifyBackgroundSyncService {
   }
 
   /**
-   * Get count of updated orders since date
+   * Get count of updated orders since date.
+   * Useful for progress estimation during incremental syncs.
+   *
+   * @param {string} shopUrl - Shopify URL.
+   * @param {string} accessToken - Token.
+   * @param {string} updatedAtMin - Date string.
+   * @returns {Promise<number>} Count of updated orders.
    */
   async getUpdatedOrderCount(shopUrl, accessToken, updatedAtMin) {
     try {
       const countUrl = `https://${shopUrl}/admin/api/${SHOPIFY_API_VERSION}/orders/count.json?status=any&updated_at_min=${encodeURIComponent(updatedAtMin)}`;
-      
+
       const response = await axios.get(countUrl, {
         headers: {
           'X-Shopify-Access-Token': accessToken

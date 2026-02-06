@@ -351,9 +351,16 @@ async function connectPlatform(req, res) {
 
   } catch (error) {
     console.error('❌ Shipping connection error:', error);
+    console.error('❌ Error details:', {
+      message: error.message,
+      stack: error.stack,
+      response: error.response?.data,
+      status: error.response?.status
+    });
     res.status(500).json({
       error: 'Failed to connect shipping platform',
-      message: error.message
+      message: error.message,
+      details: error.response?.data || 'No additional details available'
     });
   }
 }

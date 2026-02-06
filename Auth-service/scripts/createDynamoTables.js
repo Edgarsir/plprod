@@ -124,6 +124,15 @@ const tables = [
       { AttributeName: 'userId', AttributeType: 'S' },
       { AttributeName: 'shipmentId', AttributeType: 'S' }
     ]
+  },
+  {
+    name: 'shiprocket_sync_meta',
+    keySchema: [
+      { AttributeName: 'userId', KeyType: 'HASH' }
+    ],
+    attributeDefinitions: [
+      { AttributeName: 'userId', AttributeType: 'S' }
+    ]
   }
 ];
 

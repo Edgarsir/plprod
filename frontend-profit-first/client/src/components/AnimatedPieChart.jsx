@@ -107,13 +107,13 @@ export const AnimatedPieChart = ({ data, centerLabel, centerValue, size = 400 })
   const [isVisible, setIsVisible] = useState(false);
   const containerRef = useRef(null);
 
-  const padding = 80; // Increased padding for labels
+  const padding = 80; // Reduced padding since legends are closer
   const svgSize = size + (padding * 2);
   const centerX = svgSize / 2;
   const centerY = svgSize / 2;
   const radius = size * 0.22;
   const innerRadius = size * 0.16;
-  const labelRadius = size * 0.32; // Slightly reduced to keep labels closer initially
+  const labelRadius = size * 0.32; // Adjusted for closer legend layout
 
   // Calculate total value
   const totalValue = data.reduce((sum, item) => sum + item.value, 0);
@@ -399,18 +399,40 @@ export const AnimatedPieChart = ({ data, centerLabel, centerValue, size = 400 })
         );
       })()}
 
-      {/* Legend Below Chart - 2 rows layout */}
-      <div className="absolute bottom-0 left-0 right-0 px-4 pb-3">
-        <div className="grid grid-cols-3 gap-x-4 gap-y-2 justify-items-center">
-          {data.map((item, index) => (
-            <div key={index} className="flex items-center gap-2">
-              <div 
-                className="w-3 h-3 rounded-sm flex-shrink-0"
-                style={{ backgroundColor: item.color }}
-              />
-              <span className="text-gray-300 text-xs font-medium whitespace-nowrap">{item.name}</span>
-            </div>
-          ))}
+      {/* Legend on Left and Right sides - Positioned closer to pie chart */}
+      <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+        <div className="relative flex items-center" style={{ width: '100%', maxWidth: '600px' }}>
+          {/* Left side legend */}
+          <div className="absolute left-0 flex flex-col gap-3 items-start pointer-events-auto" style={{ transform: 'translateX(-200px)' }}>
+            {data.slice(0, Math.ceil(data.length / 2)).map((item, index) => (
+              <div key={index} className="flex items-center gap-2">
+                <div 
+                  className="w-3 h-3 rounded-sm flex-shrink-0 shadow-md"
+                  style={{ backgroundColor: item.color }}
+                />
+                <div className="flex flex-col">
+                  <span className="text-gray-300 text-xs font-medium whitespace-nowrap">{item.name}</span>
+                  <span className="text-gray-500 text-[10px]">₹{item.value.toLocaleString('en-IN', { maximumFractionDigits: 0 })}</span>
+                </div>
+              </div>
+            ))}
+          </div>
+          
+          {/* Right side legend */}
+          <div className="absolute right-0 flex flex-col gap-3 items-end pointer-events-auto" style={{ transform: 'translateX(200px)' }}>
+            {data.slice(Math.ceil(data.length / 2)).map((item, index) => (
+              <div key={index} className="flex items-center gap-2">
+                <div className="flex flex-col items-end">
+                  <span className="text-gray-300 text-xs font-medium whitespace-nowrap">{item.name}</span>
+                  <span className="text-gray-500 text-[10px]">₹{item.value.toLocaleString('en-IN', { maximumFractionDigits: 0 })}</span>
+                </div>
+                <div 
+                  className="w-3 h-3 rounded-sm flex-shrink-0 shadow-md"
+                  style={{ backgroundColor: item.color }}
+                />
+              </div>
+            ))}
+          </div>
         </div>
       </div>
     </div>

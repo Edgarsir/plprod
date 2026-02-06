@@ -13,7 +13,10 @@ const CACHE_TTL = 5 * 60 * 1000; // 5 minutes
 const MAX_CACHE_SIZE = 200;
 
 /**
- * Get cached dashboard data (Redis or in-memory fallback)
+ * Retrieves cached dashboard data from Redis or in-memory fallback.
+ * Checks Redis first, then falls back to local memory cache if Redis is unavailable or empty.
+ * @param {string} cacheKey - The unique key for the dashboard data cache.
+ * @returns {Promise<object|null>} The cached data object or null if not found/expired.
  */
 async function getCachedDashboard(cacheKey) {
   // Try Redis first
@@ -28,7 +31,7 @@ async function getCachedDashboard(cacheKey) {
       console.error('Redis cache error:', error.message);
     }
   }
-  
+
   // Fallback to in-memory cache
   const cached = dashboardCache.get(cacheKey);
   if (cached && Date.now() - cached.timestamp < CACHE_TTL) {
@@ -37,16 +40,20 @@ async function getCachedDashboard(cacheKey) {
     dashboardCache.set(cacheKey, cached);
     return cached.data;
   }
-  
+
   if (cached) {
     dashboardCache.delete(cacheKey);
   }
-  
+
   return null;
 }
 
 /**
- * Set dashboard data in cache (Redis + in-memory fallback)
+ * Stores dashboard data in both Redis (if available) and in-memory cache.
+ * Sets a TTL of 5 minutes for Redis data.
+ * @param {string} cacheKey - The unique key for the dashboard data cache.
+ * @param {object} data - The dashboard data to cache.
+ * @returns {Promise<void>}
  */
 async function setCachedDashboard(cacheKey, data) {
   // Try Redis first
@@ -58,13 +65,13 @@ async function setCachedDashboard(cacheKey, data) {
       console.error('Redis cache set error:', error.message);
     }
   }
-  
+
   // Always set in-memory cache as fallback
   if (dashboardCache.size >= MAX_CACHE_SIZE) {
     const firstKey = dashboardCache.keys().next().value;
     dashboardCache.delete(firstKey);
   }
-  
+
   dashboardCache.set(cacheKey, {
     data,
     timestamp: Date.now()
@@ -72,7 +79,8 @@ async function setCachedDashboard(cacheKey, data) {
 }
 
 /**
- * Clear expired in-memory cache entries
+ * Periodically cleans up expired entries from the in-memory cache fallback.
+ * Iterates through the map and removes items older than CACHE_TTL.
  */
 function clearExpiredCache() {
   const now = Date.now();
@@ -87,26 +95,38 @@ function clearExpiredCache() {
 setInterval(clearExpiredCache, 10 * 60 * 1000);
 
 /**
- * Get Dashboard Data
+ * Main handler to fetch and aggregate dashboard data.
+ * Orchestrates fetching data from Shopify, Meta, Shiprocket, and local DB,
+ * performs calculations, and returns a consolidated dashboard object.
+ * Supports caching and forced refresh.
+ *
  * @route GET /api/data/dashboard
  * @access Protected
+ * @param {object} req - Express request object containing user ID and query params.
+ * @param {object} res - Express response object.
  */
 async function getDashboardData(req, res) {
   const startTime = Date.now();
-  
+
   try {
     const userId = req.user.userId;
-    const { startDate, endDate } = req.query;
-    
-    // Create cache key
-    const cacheKey = `dashboard:${userId}:${startDate}:${endDate}`;
-    
-    // Check cache first
-    const cachedData = await getCachedDashboard(cacheKey);
-    if (cachedData) {
-      const duration = Date.now() - startTime;
-      console.log(`⚡ Returning cached dashboard data (${duration}ms)`);
-      return res.json(cachedData);
+    const { startDate, endDate, forceRefresh } = req.query;
+
+    // Create cache key with version to bust cache when calculation changes
+    // Increment version when revenue calculation logic changes
+    const CACHE_VERSION = 'v3'; // Changed to v3 to use manual Total Sales formula
+    const cacheKey = `dashboard:${CACHE_VERSION}:${userId}:${startDate}:${endDate}`;
+
+    // Check cache first (unless forceRefresh is requested)
+    if (!forceRefresh) {
+      const cachedData = await getCachedDashboard(cacheKey);
+      if (cachedData) {
+        const duration = Date.now() - startTime;
+        console.log(`⚡ Returning cached dashboard data (${duration}ms)`);
+        return res.json(cachedData);
+      }
+    } else {
+      console.log(`🔄 Force refresh requested, skipping cache`);
     }
 
     console.log(`\n📊 Fetching fresh dashboard data for user: ${userId}`);
@@ -115,7 +135,7 @@ async function getDashboardData(req, res) {
     // Check Shopify sync status first
     const shopifyBackgroundSync = require('../services/shopify-background-sync.service');
     const syncStatus = await shopifyBackgroundSync.getSyncStatus(userId);
-    
+
     // If sync is actively in progress, return sync status
     if (syncStatus && syncStatus.status === 'in_progress') {
       console.log(`🔄 Sync in progress for user: ${userId}`);
@@ -125,35 +145,10 @@ async function getDashboardData(req, res) {
         message: 'We are syncing your Shopify data. Please wait...'
       });
     }
-    
-    // Check if we have any orders for this user
-    const existingOrders = await getShopifyOrders(userId, '2020-01-01', '2030-12-31'); // Wide date range
-    
-    if (existingOrders.length === 0) {
-      // No orders found - user needs to sync
-      console.log(`⚠️  No orders found for user: ${userId} - needs manual sync`);
-      
-      // Check if Shopify is connected
-      const shopifyConnection = await getShopifyConnection(userId);
-      
-      if (!shopifyConnection || !shopifyConnection.accessToken) {
-        // No Shopify connection - show empty dashboard
-        console.log(`⚠️  No Shopify connection for user: ${userId}`);
-        return res.json({
-          noConnection: true,
-          message: 'Please connect your Shopify store first'
-        });
-      }
-      
-      // Shopify connected but no orders - show "Sync Now" message
-      return res.json({
-        needsSync: true,
-        message: 'No orders found. Click "Sync Shopify Orders" to fetch your data.',
-        syncStatus: syncStatus || { status: 'idle', message: 'Ready to sync' }
-      });
-    }
-    
-    console.log(`✅ Found ${existingOrders.length} orders for user: ${userId}`);
+
+    // Data is stored in DynamoDB during onboarding - just proceed to fetch
+    // No need to check for "needsSync" since data should already be there
+    console.log(`📊 Fetching dashboard data from DynamoDB...`);
 
     // Fetch data from all tables in parallel
     let [
@@ -175,7 +170,7 @@ async function getDashboardData(req, res) {
       getMetaConnection(userId),
       getMetaInsights(userId, startDate, endDate),
       getShippingConnection(userId),
-      getShiprocketShipments(userId, startDate, endDate),
+      getShiprocketShipments(userId, startDate, endDate, { forceRefresh: !!forceRefresh }),
       getOnboardingData(userId),
       getBusinessExpenses(userId)
     ]);
@@ -186,6 +181,40 @@ async function getDashboardData(req, res) {
     console.log(`   Has token: ${!!(shippingConnection && shippingConnection.token)}`);
     console.log(`   Using direct API calls (no database dependency)`);
     console.log(`   Platform: ${shippingConnection?.platform}`);
+
+    // OPTIMIZATION: Pre-process data once to avoid repeated loops
+    // 1. Create Product Cost Map
+    const productMap = new Map();
+    if (onboardingData?.step3?.productCosts) {
+      onboardingData.step3.productCosts.forEach(p => {
+        if (p.productId) productMap.set(p.productId.toString(), parseFloat(p.cost) || 0);
+      });
+    }
+    shopifyProducts.forEach(p => {
+      if (p.productId && !productMap.has(p.productId.toString())) {
+        productMap.set(p.productId.toString(), p.manufacturingCost || 0);
+      }
+    });
+
+    // 2. Deduplicate Shopify Orders
+    const uniqueOrdersMap = new Map();
+    shopifyOrders.forEach(o => {
+      const key = o.id ? o.id.toString() : (o.orderNumber ? o.orderNumber.toString() : null);
+      if (key) uniqueOrdersMap.set(key, o);
+    });
+    const uniqueOrders = Array.from(uniqueOrdersMap.values());
+
+    // 3. Filter Valid Orders (Strict Formula)
+    const validOrders = uniqueOrders.filter(order => {
+      const financialStatus = (order.financialStatus || '').toLowerCase();
+      const isTest = order.test === true;
+      const isDraft = !order.name && !order.orderNumber;
+
+      if (isTest || isDraft) return false;
+      return !(financialStatus === 'refunded' || financialStatus === 'voided' || financialStatus === 'cancelled');
+    });
+
+    console.log(`📊 Optimization: Pre-processed ${shopifyOrders.length} orders -> ${uniqueOrders.length} unique -> ${validOrders.length} valid`);
 
     // Calculate all metrics in parallel for better performance
     const [
@@ -200,16 +229,16 @@ async function getDashboardData(req, res) {
       shipping,
       orderTypeData
     ] = await Promise.all([
-      Promise.resolve(calculateSummary(shopifyOrders, shopifyProducts, metaInsights, shiprocketShipments, onboardingData, businessExpenses)),
+      Promise.resolve(calculateSummary(validOrders, uniqueOrders, productMap, metaInsights, shiprocketShipments, businessExpenses)),
       Promise.resolve(calculatePerformanceData(shopifyOrders, startDate, endDate, businessExpenses)),
-      Promise.resolve(calculateFinancialBreakdown(shopifyOrders, shopifyProducts, metaInsights, shiprocketShipments, onboardingData, businessExpenses)),
-      Promise.resolve(calculateMarketingMetrics(metaInsights, shopifyOrders)),
+      Promise.resolve(calculateFinancialBreakdown(validOrders, productMap, metaInsights, shiprocketShipments, businessExpenses)),
+      Promise.resolve(calculateMarketingMetrics(metaInsights, validOrders)),
       Promise.resolve(calculateMarketingChart(metaInsights, startDate, endDate)),
       Promise.resolve(calculateCustomerTypeData(shopifyOrders, startDate, endDate)),
-      Promise.resolve(calculateWebsiteMetrics(shopifyOrders, shopifyCustomers, metaInsights, shiprocketShipments, onboardingData, businessExpenses)),
-      Promise.resolve(calculateProductRankings(shopifyOrders, shopifyProducts)),
+      Promise.resolve(calculateWebsiteMetrics(validOrders, uniqueOrders, productMap, metaInsights, shiprocketShipments, businessExpenses)),
+      Promise.resolve(calculateProductRankings(validOrders, productMap)),
       Promise.resolve(calculateShippingMetrics(shiprocketShipments, shopifyOrders)),
-      Promise.resolve(calculateOrderTypeData(shopifyOrders))
+      Promise.resolve(calculateOrderTypeData(validOrders))
     ]);
 
     const dashboardData = {
@@ -240,10 +269,10 @@ async function getDashboardData(req, res) {
 
     // Cache the data (reuse cacheKey from above) - await since it's async
     await setCachedDashboard(cacheKey, dashboardData);
-    
+
     const duration = Date.now() - startTime;
     console.log(`✅ Dashboard data compiled successfully in ${duration}ms\n`);
-    
+
     if (duration > 2000) {
       console.warn(`⚠️  Slow response: ${duration}ms - Consider optimization`);
     }
@@ -262,31 +291,55 @@ async function getDashboardData(req, res) {
 
 // Helper functions to fetch data from DynamoDB
 
+/**
+ * Fetches Shopify products from DynamoDB for a specific user.
+ * Used for product cost and profitability calculations.
+ * @param {string} userId - The unique identifier of the user.
+ * @returns {Promise<Array>} Array of Shopify product objects (subset of fields).
+ */
 async function getShopifyProducts(userId) {
   try {
-    const command = new QueryCommand({
-      TableName: process.env.SHOPIFY_PRODUCTS_TABLE || 'shopify_products',
-      KeyConditionExpression: 'userId = :userId',
-      ExpressionAttributeValues: {
-        ':userId': userId
-      },
-      // Optimize: Only fetch required attributes
-      ProjectionExpression: 'userId, productId, manufacturingCost, title'
-    });
-    const result = await dynamoDB.send(command);
-    return result.Items || [];
+    let allProducts = [];
+    let lastEvaluatedKey = null;
+
+    do {
+      const command = new QueryCommand({
+        TableName: process.env.SHOPIFY_PRODUCTS_TABLE || 'shopify_products',
+        KeyConditionExpression: 'userId = :userId',
+        ExpressionAttributeValues: {
+          ':userId': userId
+        },
+        // Optimize: Only fetch required attributes
+        ProjectionExpression: 'userId, productId, manufacturingCost, title',
+        ...(lastEvaluatedKey && { ExclusiveStartKey: lastEvaluatedKey })
+      });
+
+      const result = await dynamoDB.send(command);
+      allProducts = allProducts.concat(result.Items || []);
+      lastEvaluatedKey = result.LastEvaluatedKey;
+    } while (lastEvaluatedKey);
+
+    return allProducts;
   } catch (error) {
     console.error('Error fetching Shopify products:', error.message);
     return [];
   }
 }
 
+/**
+ * Fetches Shopify orders from DynamoDB for a specific user within a date range.
+ * Handles pagination for large datasets and client-side date filtering.
+ * @param {string} userId - The unique identifier of the user.
+ * @param {string} startDate - Start date string (YYYY-MM-DD).
+ * @param {string} endDate - End date string (YYYY-MM-DD).
+ * @returns {Promise<Array>} Array of filtered Shopify order objects.
+ */
 async function getShopifyOrders(userId, startDate, endDate) {
   try {
     // Fetch all orders with pagination (DynamoDB has 1MB limit per query)
     let allOrders = [];
     let lastEvaluatedKey = null;
-    
+
     do {
       const command = new QueryCommand({
         TableName: process.env.SHOPIFY_ORDERS_TABLE || 'shopify_orders',
@@ -294,21 +347,28 @@ async function getShopifyOrders(userId, startDate, endDate) {
         ExpressionAttributeValues: {
           ':userId': userId
         },
+        // Use ExpressionAttributeNames for reserved keywords like 'name'
+        ExpressionAttributeNames: {
+          '#orderName': 'name'
+        },
+        // OPTIMIZATION: Only fetch fields needed for dashboard calculations
+        // This significantly reduces data transfer size and memory usage
+        ProjectionExpression: 'id, orderNumber, #orderName, test, financialStatus, fulfillmentStatus, createdAt, processedAt, currentSubtotalPrice, subtotalPrice, currentTotalDiscounts, totalDiscounts, totalRefunded, totalShippingPrice, shippingLines, currentTotalTax, totalTax, currentTotalDutiesSet, totalDutiesSet, currentTotalAdditionalFeesSet, totalAdditionalFeesSet, lineItems, gateway, paymentMethod, currentTotalPrice, totalPrice, customerId, customer',
         ...(lastEvaluatedKey && { ExclusiveStartKey: lastEvaluatedKey })
       });
-      
+
       const result = await dynamoDB.send(command);
       allOrders = allOrders.concat(result.Items || []);
       lastEvaluatedKey = result.LastEvaluatedKey;
     } while (lastEvaluatedKey);
-    
+
     // Filter by date range in JavaScript
     const filteredOrders = allOrders.filter(order => {
       if (!order.createdAt) return false;
       const orderDate = order.createdAt.split('T')[0];
       return orderDate >= startDate && orderDate <= endDate;
     });
-    
+
     console.log(`📦 Shopify Orders: ${filteredOrders.length} (from ${allOrders.length} total) for ${startDate} to ${endDate}`);
     return filteredOrders;
   } catch (error) {
@@ -317,23 +377,44 @@ async function getShopifyOrders(userId, startDate, endDate) {
   }
 }
 
+/**
+ * Fetches Shopify customers from DynamoDB for a specific user.
+ * Used for customer retention and repeat purchase analysis.
+ * @param {string} userId - The unique identifier of the user.
+ * @returns {Promise<Array>} Array of Shopify customer objects.
+ */
 async function getShopifyCustomers(userId) {
   try {
-    const command = new QueryCommand({
-      TableName: process.env.SHOPIFY_CUSTOMERS_TABLE || 'shopify_customers',
-      KeyConditionExpression: 'userId = :userId',
-      ExpressionAttributeValues: {
-        ':userId': userId
-      }
-    });
-    const result = await dynamoDB.send(command);
-    return result.Items || [];
+    let allCustomers = [];
+    let lastEvaluatedKey = null;
+
+    do {
+      const command = new QueryCommand({
+        TableName: process.env.SHOPIFY_CUSTOMERS_TABLE || 'shopify_customers',
+        KeyConditionExpression: 'userId = :userId',
+        ExpressionAttributeValues: {
+          ':userId': userId
+        },
+        ...(lastEvaluatedKey && { ExclusiveStartKey: lastEvaluatedKey })
+      });
+
+      const result = await dynamoDB.send(command);
+      allCustomers = allCustomers.concat(result.Items || []);
+      lastEvaluatedKey = result.LastEvaluatedKey;
+    } while (lastEvaluatedKey);
+
+    return allCustomers;
   } catch (error) {
     console.error('Error fetching Shopify customers:', error.message);
     return [];
   }
 }
 
+/**
+ * Retrieves the Shopify connection details (access token, shop URL) for a user.
+ * @param {string} userId - The unique identifier of the user.
+ * @returns {Promise<object|null>} Connection object or null if not found.
+ */
 async function getShopifyConnection(userId) {
   try {
     const command = new QueryCommand({
@@ -351,6 +432,11 @@ async function getShopifyConnection(userId) {
   }
 }
 
+/**
+ * Retrieves the Meta (Facebook Ads) connection details for a user.
+ * @param {string} userId - The unique identifier of the user.
+ * @returns {Promise<object|null>} Connection object or null if not found.
+ */
 async function getMetaConnection(userId) {
   try {
     const command = new QueryCommand({
@@ -368,31 +454,48 @@ async function getMetaConnection(userId) {
   }
 }
 
+/**
+ * Fetches Meta Ad insights (spend, impressions, clicks) from DynamoDB.
+ * Aggregates data across all connected ad accounts for the user within the date range.
+ * @param {string} userId - The unique identifier of the user.
+ * @param {string} startDate - Start date string (YYYY-MM-DD).
+ * @param {string} endDate - End date string (YYYY-MM-DD).
+ * @returns {Promise<Array>} Array of Meta insight objects sorted by date.
+ */
 async function getMetaInsights(userId, startDate, endDate) {
   try {
     // Get ALL Meta insights for the user (don't filter by specific ad account)
-    const command = new ScanCommand({
-      TableName: process.env.META_INSIGHTS_TABLE || 'meta_insights',
-      FilterExpression: 'userId = :userId AND #date BETWEEN :startDate AND :endDate',
-      ExpressionAttributeValues: {
-        ':userId': userId,
-        ':startDate': startDate,
-        ':endDate': endDate
-      },
-      ExpressionAttributeNames: {
-        '#date': 'date'
-      },
-      ProjectionExpression: 'userId, #date, adSpend, reach, linkClicks, impressions, metaRevenue, adAccountId'
-    });
-    
-    const result = await dynamoDB.send(command);
-    const insights = result.Items || [];
-    
+    let allInsights = [];
+    let lastEvaluatedKey = null;
+
+    do {
+      const command = new ScanCommand({
+        TableName: process.env.META_INSIGHTS_TABLE || 'meta_insights',
+        FilterExpression: 'userId = :userId AND #date BETWEEN :startDate AND :endDate',
+        ExpressionAttributeValues: {
+          ':userId': userId,
+          ':startDate': startDate,
+          ':endDate': endDate
+        },
+        ExpressionAttributeNames: {
+          '#date': 'date'
+        },
+        ProjectionExpression: 'userId, #date, adSpend, reach, linkClicks, impressions, metaRevenue, adAccountId',
+        ...(lastEvaluatedKey && { ExclusiveStartKey: lastEvaluatedKey })
+      });
+
+      const result = await dynamoDB.send(command);
+      allInsights = allInsights.concat(result.Items || []);
+      lastEvaluatedKey = result.LastEvaluatedKey;
+    } while (lastEvaluatedKey);
+
+    const insights = allInsights;
+
     console.log(`📊 Meta Insights: Found ${insights.length} insights for user ${userId} (${startDate} to ${endDate})`);
-    
+
     if (insights.length === 0) {
       console.log(`⚠️  No Meta insights found for user ${userId}`);
-      
+
       // Debug: Check if there are ANY insights for this user (without date filter)
       const debugCommand = new ScanCommand({
         TableName: process.env.META_INSIGHTS_TABLE || 'meta_insights',
@@ -405,10 +508,10 @@ async function getMetaInsights(userId, startDate, endDate) {
           '#date': 'date'
         }
       });
-      
+
       const debugResult = await dynamoDB.send(debugCommand);
       const allInsights = debugResult.Items || [];
-      
+
       if (allInsights.length > 0) {
         console.log(`🔍 Found ${allInsights.length} total insights for user (all dates):`);
         allInsights.forEach(insight => {
@@ -417,10 +520,10 @@ async function getMetaInsights(userId, startDate, endDate) {
       } else {
         console.log(`🔍 No Meta insights found for user ${userId} at all`);
       }
-      
+
       return [];
     }
-    
+
     // Group by ad account to see what accounts have data
     const accountGroups = {};
     insights.forEach(insight => {
@@ -430,17 +533,17 @@ async function getMetaInsights(userId, startDate, endDate) {
       }
       accountGroups[accountId].push(insight);
     });
-    
+
     console.log(`📊 Meta insights by ad account:`);
     Object.keys(accountGroups).forEach(accountId => {
       const accountInsights = accountGroups[accountId];
       const totalSpend = accountInsights.reduce((sum, insight) => sum + (insight.adSpend || 0), 0);
       console.log(`   Account ${accountId}: ${accountInsights.length} insights, ₹${totalSpend} total spend`);
     });
-    
+
     // Sort by date
     const sortedInsights = insights.sort((a, b) => a.date.localeCompare(b.date));
-    
+
     // Debug: Log ad spend details
     console.log(`📊 Meta Ad Spend (All accounts):`);
     sortedInsights.forEach(insight => {
@@ -448,7 +551,7 @@ async function getMetaInsights(userId, startDate, endDate) {
     });
     const totalAdSpend = sortedInsights.reduce((sum, insight) => sum + (insight.adSpend || 0), 0);
     console.log(`   Total Ad Spend: ₹${totalAdSpend}`);
-    
+
     return sortedInsights;
   } catch (error) {
     console.error('Error fetching Meta insights:', error.message);
@@ -456,6 +559,11 @@ async function getMetaInsights(userId, startDate, endDate) {
   }
 }
 
+/**
+ * Retrieves the Shipping (Shiprocket) connection details for a user.
+ * @param {string} userId - The unique identifier of the user.
+ * @returns {Promise<object|null>} Connection object containing API token or null.
+ */
 async function getShippingConnection(userId) {
   try {
     const command = new QueryCommand({
@@ -473,108 +581,127 @@ async function getShippingConnection(userId) {
   }
 }
 
-async function getShiprocketShipments(userId, startDate, endDate) {
+/**
+ * Fetches Shiprocket shipments with DynamoDB caching.
+ * Uses a cache-first strategy to reduce API calls:
+ * 1. First checks DynamoDB for cached data
+ * 2. If cache is fresh (< 1 hour), returns cached data
+ * 3. If cache is stale or missing, fetches from Shiprocket API and caches result
+ * 
+ * @param {string} userId - The unique identifier of the user.
+ * @param {string} startDate - Start date string (YYYY-MM-DD).
+ * @param {string} endDate - End date string (YYYY-MM-DD).
+ * @param {object} options - Optional settings.
+ * @param {boolean} options.forceRefresh - If true, bypasses cache and fetches fresh data.
+ * @returns {Promise<Array>} Array of shipment objects (from cache or API).
+ */
+async function getShiprocketShipments(userId, startDate, endDate, options = {}) {
   try {
-    console.log(`\n📦 === FETCHING SHIPROCKET DATA FROM API ===`);
+    console.log(`\n📦 === FETCHING SHIPROCKET DATA (CACHE-FIRST) ===`);
     console.log(`📅 Date Range: ${startDate} to ${endDate}`);
     console.log(`👤 User ID: ${userId}`);
-    
-    // Get shipping connection
+
+    // Get shipping connection for token
     const shippingConnection = await getShippingConnection(userId);
-    
+
     if (!shippingConnection || !shippingConnection.token) {
       console.log(`❌ No Shiprocket token found for user ${userId}`);
       return [];
     }
-    
-    console.log(`✅ Found Shiprocket token, fetching orders directly from Shiprocket API...`);
-    
-    // Use the Shiprocket service to fetch orders directly from API
+
+    console.log(`✅ Found Shiprocket token, using cache-first strategy...`);
+
+    // Use the new cache-first approach from shiprocket.service
     const shiprocketService = require('../services/shiprocket.service');
-    const result = await shiprocketService.fetchOrdersDirectly(shippingConnection.token, {
+    const result = await shiprocketService.getShiprocketDataWithCache(
+      userId,
+      shippingConnection.token,
       startDate,
       endDate,
-      maxPages: 20, // Increased to get more data
-      perPage: 250   // Increased page size
-    });
-    
+      {
+        cacheTTLHours: 1,      // Cache valid for 1 hour
+        maxPages: 10,          // Limit API pages for performance
+        perPage: 250,          // Fetch 250 records per page
+        forceRefresh: options.forceRefresh || false  // Pass through forceRefresh option
+      }
+    );
+
     if (!result.success) {
-      console.log(`❌ Failed to fetch orders from Shiprocket API: ${result.error}`);
+      console.log(`❌ Failed to fetch Shiprocket data: ${result.error}`);
       return [];
     }
-    
+
     const shipments = result.shipments || [];
-    console.log(`📦 Got ${shipments.length} shipments from Shiprocket API`);
-    
-    // Show date range of fetched orders
+    console.log(`📦 Got ${shipments.length} shipments (source: ${result.source})`);
+
+    // Log data source for debugging
+    if (result.source === 'dynamodb_cache') {
+      console.log(`⚡ Data served from DynamoDB cache (age: ${result.cacheAge?.toFixed(2)}h)`);
+    } else if (result.source === 'shiprocket_api') {
+      console.log(`🌐 Fresh data fetched from Shiprocket API and cached`);
+    } else if (result.source === 'dynamodb_stale_cache') {
+      console.log(`⚠️  Using stale cache due to API failure: ${result.warning}`);
+    } else if (result.source === 'dynamodb_fallback') {
+      console.log(`🔄 Using fallback cache: ${result.warning}`);
+    }
+
+    // Show quick summary if we have data
     if (shipments.length > 0) {
       const orderDates = shipments
         .map(s => s.parsedOrderDate || s.orderDate || s.createdAt)
         .filter(date => date)
         .sort();
-      
+
       if (orderDates.length > 0) {
-        console.log(`� Ordaer date range in results: ${orderDates[0]} to ${orderDates[orderDates.length - 1]}`);
+        console.log(`📅 Order date range in results: ${orderDates[0]} to ${orderDates[orderDates.length - 1]}`);
       }
-      
+
       // Show revenue analysis
       let totalRevenue = 0;
       let shipmentsWithRevenue = 0;
       const statusCounts = {};
-      
+
       shipments.forEach(shipment => {
         // Count statuses
         const status = shipment.status || 'NO_STATUS';
         statusCounts[status] = (statusCounts[status] || 0) + 1;
-        
+
         // Check revenue
         const revenue = parseFloat(
-          shipment.total || 
-          shipment.orderValue || 
-          shipment.codCharges || 
-          shipment.totalAmount || 
-          shipment.amount || 
+          shipment.total ||
+          shipment.orderValue ||
+          shipment.codCharges ||
+          shipment.totalAmount ||
+          shipment.amount ||
           0
         );
-        
+
         if (revenue > 0) {
           totalRevenue += revenue;
           shipmentsWithRevenue++;
         }
       });
-      
-      console.log(`📊 Shiprocket API Data Analysis:`);
+
+      console.log(`📊 Shiprocket Data Analysis:`);
       console.log(`   Status breakdown:`, statusCounts);
-      console.log(`   Revenue: ${shipmentsWithRevenue}/${shipments.length} shipments have revenue, Total: ₹${totalRevenue}`);
-      
-      // Show first few shipments for debugging
-      console.log(`📋 First 3 shipments from API:`);
-      shipments.slice(0, 3).forEach((shipment, index) => {
-        const revenue = parseFloat(
-          shipment.total || 
-          shipment.orderValue || 
-          shipment.codCharges || 
-          shipment.totalAmount || 
-          shipment.amount || 
-          0
-        );
-        console.log(`   ${index + 1}. ID: ${shipment.shipmentId}, Status: ${shipment.status}, Revenue: ₹${revenue}, Order: ${shipment.orderId}, Date: ${shipment.parsedOrderDate}`);
-      });
-      
-      // Show available fields
-      console.log(`📋 Available fields in API response:`, Object.keys(shipments[0]));
+      console.log(`   Revenue: ${shipmentsWithRevenue}/${shipments.length} shipments have revenue, Total: ₹${totalRevenue.toFixed(2)}`);
     }
-    
-    console.log(`📦 === SHIPROCKET API FETCH COMPLETE ===\n`);
-    
+
+    console.log(`📦 === SHIPROCKET FETCH COMPLETE ===\n`);
+
     return shipments;
   } catch (error) {
-    console.error('❌ Shiprocket API fetch error:', error.message);
+    console.error('❌ Shiprocket fetch error:', error.message);
     console.error('Stack trace:', error.stack);
     return [];
   }
 }
 
+/**
+ * Retrieves user onboarding data, which includes manual product costs (COGS).
+ * @param {string} userId - The unique identifier of the user.
+ * @returns {Promise<object|null>} Onboarding data object or null.
+ */
 async function getOnboardingData(userId) {
   try {
     const command = new QueryCommand({
@@ -592,6 +719,12 @@ async function getOnboardingData(userId) {
   }
 }
 
+/**
+ * Retrieves fixed business expenses configured by the user (rent, staff, agency fees).
+ * Returns default values if no expenses are set.
+ * @param {string} userId - The unique identifier of the user.
+ * @returns {Promise<object>} Object containing monthly business expense values.
+ */
 async function getBusinessExpenses(userId) {
   try {
     const command = new QueryCommand({
@@ -604,7 +737,7 @@ async function getBusinessExpenses(userId) {
     });
     const result = await dynamoDB.send(command);
     const user = result.Items?.[0];
-    
+
     return user?.businessExpenses || {
       agencyFees: 0,
       rtoHandlingFees: 0,
@@ -628,31 +761,42 @@ async function getBusinessExpenses(userId) {
 
 // Shiprocket-specific calculation functions
 
+/**
+ * Calculates a comprehensive summary of Shiprocket performance.
+ * Focuses purely on shipping data to determine delivered orders, shipping revenue, and costs.
+ * @param {Array} orders - Shopify orders (not primarily used here, but passed for context).
+ * @param {Array} products - Shopify products (used for COGS fallback).
+ * @param {Array} metaInsights - Meta ads data (for Ad spend calculation).
+ * @param {Array} shiprocketShipments - Raw shipment data from Shiprocket.
+ * @param {object} onboardingData - Contains manual product costs.
+ * @param {object} businessExpenses - Fixed business expenses.
+ * @returns {Array} Array of metric objects for the dashboard (Revenue, Profit, ROAS, etc.).
+ */
 function calculateShiprocketSummary(orders, products, metaInsights, shiprocketShipments, onboardingData, businessExpenses) {
   console.log(`📦 Shiprocket Summary - Using ONLY Shiprocket API data...`);
-  
+
   // Filter for delivered Shiprocket orders only - NO SHOPIFY DATA
   const deliveredShipments = shiprocketShipments.filter(shipment => {
     const status = (shipment.status || '').toLowerCase();
     const statusCode = shipment.statusCode;
-    
+
     // Check ONLY Shiprocket delivery statuses
-    const isShiprocketDelivered = status === 'delivered' || 
-           status === 'delivered successfully' ||
-           status === 'delivery completed' ||
-           status === 'delivered to buyer' ||
-           status === 'shipment delivered' ||
-           status === 'delivered to customer' ||
-           status.includes('delivered') ||
-           statusCode === 6 || statusCode === '6' ||
-           statusCode === 7 || statusCode === '7' ||
-           statusCode === 8 || statusCode === '8';
-    
+    const isShiprocketDelivered = status === 'delivered' ||
+      status === 'delivered successfully' ||
+      status === 'delivery completed' ||
+      status === 'delivered to buyer' ||
+      status === 'shipment delivered' ||
+      status === 'delivered to customer' ||
+      status.includes('delivered') ||
+      statusCode === 6 || statusCode === '6' ||
+      statusCode === 7 || statusCode === '7' ||
+      statusCode === 8 || statusCode === '8';
+
     return isShiprocketDelivered;
   });
 
   console.log(`📦 Shiprocket Summary: ${deliveredShipments.length} delivered out of ${shiprocketShipments.length} total shipments`);
-  
+
   // Debug: Show all statuses in the shipments
   if (shiprocketShipments.length > 0) {
     const statusCounts = {};
@@ -661,35 +805,35 @@ function calculateShiprocketSummary(orders, products, metaInsights, shiprocketSh
       statusCounts[status] = (statusCounts[status] || 0) + 1;
     });
     console.log(`📊 All shipment statuses:`, statusCounts);
-    
+
     // Show what we consider "delivered"
     const deliveredStatuses = deliveredShipments.map(s => s.status).filter((v, i, a) => a.indexOf(v) === i);
     console.log(`✅ Delivered statuses found:`, deliveredStatuses);
   }
-  
+
   // If no delivered shipments, let's be more liberal with status matching
   if (deliveredShipments.length === 0 && shiprocketShipments.length > 0) {
     console.log(`⚠️  No delivered shipments found with strict matching, trying liberal matching...`);
-    
+
     // Try more liberal status matching
     const liberalDelivered = shiprocketShipments.filter(shipment => {
       const status = (shipment.status || '').toLowerCase();
       const statusCode = shipment.statusCode;
-      
+
       // More liberal matching - exclude only clearly failed statuses
       const isNotFailed = !status.includes('rto') &&
-                         !status.includes('return') &&
-                         !status.includes('cancel') &&
-                         !status.includes('failed') &&
-                         !status.includes('exception') &&
-                         !status.includes('lost') &&
-                         statusCode !== 9 && // RTO
-                         statusCode !== 10 && // Cancelled
-                         statusCode !== 11; // Lost
-      
+        !status.includes('return') &&
+        !status.includes('cancel') &&
+        !status.includes('failed') &&
+        !status.includes('exception') &&
+        !status.includes('lost') &&
+        statusCode !== 9 && // RTO
+        statusCode !== 10 && // Cancelled
+        statusCode !== 11; // Lost
+
       return isNotFailed && status !== 'no_status' && status !== '';
     });
-    
+
     if (liberalDelivered.length > 0) {
       console.log(`📦 Liberal matching found ${liberalDelivered.length} non-failed shipments`);
       deliveredShipments.length = 0; // Clear array
@@ -738,7 +882,7 @@ function calculateShiprocketSummary(orders, products, metaInsights, shiprocketSh
     // Get revenue from Shiprocket API data - try multiple field names
     let shipmentRevenue = 0;
     let revenueSource = 'none';
-    
+
     // Try Shiprocket API revenue fields (these are the most common from API)
     if (shipment.total && shipment.total > 0) {
       shipmentRevenue = parseFloat(shipment.total);
@@ -780,29 +924,97 @@ function calculateShiprocketSummary(orders, products, metaInsights, shiprocketSh
       // No revenue data available - skip this shipment (no estimates)
       shipmentRevenue = 0;
       revenueSource = 'no_data';
-      
+
       if (index < 5) { // Log first few cases with no revenue
         console.log(`⚠️  No revenue field found for shipment ${shipment.shipmentId || shipment.id}`);
       }
     }
-    
+
     shiprocketRevenue += shipmentRevenue;
-    
+
     // Log first few shipments for debugging
     if (index < 5) {
       console.log(`   📦 Shipment ${index + 1}: ID=${shipment.shipmentId || shipment.id}, Revenue=₹${shipmentRevenue} (${revenueSource}), Status=${shipment.status}`);
     }
   });
 
-  // COGS - Not available from Shiprocket (requires product cost data)
-  shiprocketCogs = 0; // No estimates
+  // COGS - Calculate from delivered orders using onboarding product costs
+  shiprocketCogs = 0;
+
+  console.log(`\n🔍 COGS CALCULATION (Delivered Orders):`);
+  console.log(`   Delivered shipments: ${deliveredShipments.length}`);
+  console.log(`   Shopify orders available: ${orders.length}`);
+  console.log(`   Products available: ${products.length}`);
+  console.log(`   Onboarding data exists: ${!!onboardingData}`);
+
+  // Build product cost map from onboarding (primary) and products table (fallback)
+  const productCostMap = new Map();
+
+  // First, load from onboarding step3 (most accurate)
+  if (onboardingData && onboardingData.step3 && onboardingData.step3.productCosts) {
+    Object.entries(onboardingData.step3.productCosts).forEach(([productId, cost]) => {
+      const numericCost = parseFloat(cost) || 0;
+      if (numericCost > 0) {
+        productCostMap.set(productId.toString(), numericCost);
+        console.log(`   ✅ Onboarding: Product ${productId}: Cost = ₹${numericCost}`);
+      }
+    });
+  }
+
+  // Fallback to products table
+  products.forEach(p => {
+    const productId = p.productId?.toString();
+    if (productId && !productCostMap.has(productId) && p.manufacturingCost) {
+      const cost = parseFloat(p.manufacturingCost) || 0;
+      if (cost > 0) {
+        productCostMap.set(productId, cost);
+        console.log(`   📦 Products table: Product ${productId}: Cost = ₹${cost}`);
+      }
+    }
+  });
+
+  console.log(`   Total products with costs: ${productCostMap.size}`);
+
+  // Calculate COGS for delivered orders
+  deliveredShipments.forEach((shipment, index) => {
+    const channelOrderId = shipment.channelOrderId || shipment.channel_order_id || shipment.orderId;
+
+    if (!channelOrderId) return;
+
+    // Find matching Shopify order
+    const shopifyOrder = orders.find(o =>
+      o.name === channelOrderId ||
+      o.id?.toString() === channelOrderId?.toString() ||
+      o.orderNumber?.toString() === channelOrderId?.toString()
+    );
+
+    if (!shopifyOrder || !shopifyOrder.lineItems) return;
+
+    // Calculate COGS for this order's line items
+    let orderCogs = 0;
+    shopifyOrder.lineItems.forEach(item => {
+      const productId = item.product_id?.toString();
+      const quantity = item.quantity || 0;
+      const unitCost = productCostMap.get(productId) || 0;
+
+      orderCogs += unitCost * quantity;
+
+      if (index < 3 && unitCost > 0) {
+        console.log(`   Order ${channelOrderId}: Product ${productId} × ${quantity} = ₹${unitCost * quantity}`);
+      }
+    });
+
+    shiprocketCogs += orderCogs;
+  });
+
+  console.log(`   ✅ Total COGS (Delivered Orders): ₹${shiprocketCogs.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
 
   console.log(`💰 Revenue calculation complete (SHIPROCKET ONLY):`);
   console.log(`   Total Revenue: ₹${shiprocketRevenue}`);
   console.log(`   Revenue Sources:`, revenueSourceCounts);
   console.log(`   Average per shipment: ₹${deliveredOrderCount > 0 ? (shiprocketRevenue / deliveredOrderCount).toFixed(0) : 0}`);
   console.log(`   Total COGS: ₹${shiprocketCogs} (actual data only)`);
-  
+
   // If still no revenue, there might be a data structure issue
   if (shiprocketRevenue === 0 && deliveredShipments.length > 0) {
     console.log(`❌ CRITICAL: No revenue calculated despite having ${deliveredShipments.length} shipments!`);
@@ -815,11 +1027,11 @@ function calculateShiprocketSummary(orders, products, metaInsights, shiprocketSh
     // Check if this is a prepaid order
     const paymentMethod = (shipment.paymentMethod || '').toLowerCase();
     const isPrepaid = paymentMethod === 'prepaid';
-    
+
     if (isPrepaid) {
       // Get revenue from Shiprocket API data - try multiple field names
       let shipmentRevenue = 0;
-      
+
       if (shipment.total && shipment.total > 0) {
         shipmentRevenue = parseFloat(shipment.total);
       } else if (shipment.orderValue && shipment.orderValue > 0) {
@@ -835,7 +1047,7 @@ function calculateShiprocketSummary(orders, products, metaInsights, shiprocketSh
       } else if (shipment.total_amount && shipment.total_amount > 0) {
         shipmentRevenue = parseFloat(shipment.total_amount);
       }
-      
+
       shiprocketPrepaidRevenue += shipmentRevenue;
     }
   });
@@ -848,7 +1060,7 @@ function calculateShiprocketSummary(orders, products, metaInsights, shiprocketSh
   // Shipping Cost from delivered orders only - try multiple field names
   let shippingCost = deliveredShipments.reduce((sum, shipment) => {
     let cost = 0;
-    
+
     // Try different shipping cost field names
     if (shipment.totalCharges && shipment.totalCharges > 0) {
       cost = parseFloat(shipment.totalCharges);
@@ -861,10 +1073,10 @@ function calculateShiprocketSummary(orders, products, metaInsights, shiprocketSh
     } else if (shipment.charges && shipment.charges > 0) {
       cost = parseFloat(shipment.charges);
     }
-    
+
     return sum + cost;
   }, 0);
-  
+
   // No estimates - use actual shipping cost only
   if (shippingCost === 0) {
     console.log(`⚠️  No shipping cost data found from Shiprocket API`);
@@ -873,25 +1085,34 @@ function calculateShiprocketSummary(orders, products, metaInsights, shiprocketSh
   // Business Expenses (based on Shiprocket revenue)
   const daysInPeriod = Math.ceil((new Date() - new Date(Date.now() - 30 * 24 * 60 * 60 * 1000)) / (1000 * 60 * 60 * 24));
   const monthlyMultiplier = daysInPeriod / 30;
-  
+
   const agencyFees = (businessExpenses.agencyFees || 0) * monthlyMultiplier;
   const rtoHandlingFees = (businessExpenses.rtoHandlingFees || 0) * monthlyMultiplier;
   const staffFees = (businessExpenses.staffFees || 0) * monthlyMultiplier;
   const officeRent = (businessExpenses.officeRent || 0) * monthlyMultiplier;
   const otherBusinessExpenses = (businessExpenses.otherExpenses || 0) * monthlyMultiplier;
   const paymentGatewayFees = shiprocketPrepaidRevenue * ((businessExpenses.paymentGatewayFeePercent || 2.5) / 100);
-  
+
   const totalBusinessExpenses = agencyFees + rtoHandlingFees + staffFees + officeRent + otherBusinessExpenses + paymentGatewayFees;
 
   // Profit calculations
   const grossProfit = shiprocketRevenue - shiprocketCogs;
   const netProfit = shiprocketRevenue - (shiprocketCogs + adSpend + shippingCost + totalBusinessExpenses);
+
+  // Calculate Meta ROAS (using Meta's attributed revenue from conversion tracking)
+  const metaRevenue = metaInsights.reduce((sum, i) => sum + (i.metaRevenue || 0), 0);
+  const metaROAS = adSpend > 0 && metaRevenue > 0 ? metaRevenue / adSpend : 0;
   
+  // Blended ROAS (using total Shopify revenue - includes all channels)
+  const blendedROAS = adSpend > 0 ? shiprocketRevenue / adSpend : 0;
+  
+  // Use Meta ROAS if available (more accurate), otherwise use blended
+  const roas = metaRevenue > 0 ? metaROAS : blendedROAS;
+
   // Metrics
   const grossProfitMargin = shiprocketRevenue > 0 ? (grossProfit / shiprocketRevenue) * 100 : 0;
   const netProfitMargin = shiprocketRevenue > 0 ? (netProfit / shiprocketRevenue) * 100 : 0;
   const aov = deliveredOrderCount > 0 ? shiprocketRevenue / deliveredOrderCount : 0;
-  const roas = adSpend > 0 ? shiprocketRevenue / adSpend : 0;
   const deliveryRate = shiprocketShipments.length > 0 ? (deliveredOrderCount / shiprocketShipments.length) * 100 : 0;
   const cpp = deliveredOrderCount > 0 ? adSpend / deliveredOrderCount : 0;
   const poas = adSpend > 0 ? netProfit / adSpend : 0;
@@ -901,7 +1122,11 @@ function calculateShiprocketSummary(orders, products, metaInsights, shiprocketSh
     deliveredOrderCount,
     grossProfit,
     netProfit,
-    deliveryRate: `${deliveryRate.toFixed(2)}%`
+    deliveryRate: `${deliveryRate.toFixed(2)}%`,
+    metaRevenue,
+    metaROAS: metaROAS.toFixed(2),
+    blendedROAS: blendedROAS.toFixed(2),
+    usingMetaROAS: metaRevenue > 0
   });
 
   return [
@@ -910,32 +1135,40 @@ function calculateShiprocketSummary(orders, products, metaInsights, shiprocketSh
     { title: 'Total Revenue', value: `₹${shiprocketRevenue.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`, formula: 'Revenue from delivered orders only' },
     { title: 'Delivery Rate', value: `${deliveryRate.toFixed(2)}%`, formula: '(Delivered Orders / Total Shipments) × 100' },
     { title: 'Average Order Value', value: `₹${aov.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`, formula: 'Revenue ÷ Delivered Orders' },
-    
+
     // Cost Breakdown
     { title: 'COGS', value: `₹${shiprocketCogs.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`, formula: 'Cost of Goods Sold for delivered orders' },
     { title: 'Shipping Cost', value: `₹${shippingCost.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`, formula: 'Total logistics expense' },
     { title: 'Shipping Per Order', value: `₹${deliveredOrderCount > 0 ? (shippingCost / deliveredOrderCount).toLocaleString('en-IN', { maximumFractionDigits: 0 }) : '0'}`, formula: 'Shipping Cost / Delivered Orders' },
     { title: 'Ad Spend', value: `₹${adSpend.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`, formula: 'Total marketing spend' },
     { title: 'Business Expenses', value: `₹${totalBusinessExpenses.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`, formula: 'Agency + Gateway + Staff + Rent + Other' },
-    
+
     // Profit Metrics
     { title: 'Gross Profit', value: `₹${grossProfit.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`, formula: 'Revenue - COGS' },
     { title: 'Net Profit', value: `₹${netProfit.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`, formula: 'Revenue - (COGS + Ad Spend + Shipping + Business Expenses)' },
     { title: 'Gross Profit Margin', value: `${grossProfitMargin.toFixed(2)}%`, formula: '(Gross Profit / Revenue) × 100' },
     { title: 'Net Profit Margin', value: `${netProfitMargin.toFixed(2)}%`, formula: '(Net Profit / Revenue) × 100' },
     { title: 'Net Profit Per Order', value: `₹${deliveredOrderCount > 0 ? (netProfit / deliveredOrderCount).toLocaleString('en-IN', { maximumFractionDigits: 0 }) : '0'}`, formula: 'Net Profit / Delivered Orders' },
-    
+
     // Marketing Metrics
-    { title: 'ROAS', value: roas.toFixed(2), formula: 'Revenue ÷ Ad Spend' },
+    { title: 'ROAS', value: roas.toFixed(2), formula: metaRevenue > 0 ? 'Meta Attributed Revenue ÷ Ad Spend' : 'Total Revenue ÷ Ad Spend', subtitle: metaRevenue > 0 ? 'From Meta conversion tracking' : 'Blended (all channels)' },
     { title: 'POAS', value: poas.toFixed(2), formula: 'Net Profit ÷ Ad Spend' },
     { title: 'Cost per Purchase', value: `₹${cpp.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`, formula: 'Ad Spend ÷ Delivered Orders' },
-    
+
     // Shipping Performance
     { title: 'Total Shipments', value: shiprocketShipments.length.toLocaleString('en-IN'), formula: 'All Shiprocket shipments in date range' },
     { title: 'Pending Deliveries', value: (shiprocketShipments.length - deliveredOrderCount).toLocaleString('en-IN'), formula: 'Total Shipments - Delivered Orders' }
   ];
 }
 
+/**
+ * Generates daily performance data for Shiprocket shipments.
+ * Used for the performance chart in the Shiprocket dashboard.
+ * @param {Array} shiprocketShipments - Raw shipment data.
+ * @param {string} startDate - Start date (YYYY-MM-DD).
+ * @param {string} endDate - End date (YYYY-MM-DD).
+ * @returns {Array} Array of daily data points (revenue, costs, profit) sorted by date.
+ */
 function calculateShiprocketPerformanceData(shiprocketShipments, startDate, endDate) {
   if (!shiprocketShipments || shiprocketShipments.length === 0) {
     return [];
@@ -943,23 +1176,23 @@ function calculateShiprocketPerformanceData(shiprocketShipments, startDate, endD
 
   // Group delivered shipments by date
   const deliveredByDate = new Map();
-  
+
   const deliveredShipments = shiprocketShipments.filter(shipment => {
     const status = (shipment.status || '').toLowerCase();
     const statusCode = shipment.statusCode;
-    
-    return status === 'delivered' || 
-           status === 'delivered successfully' ||
-           status.includes('delivered') ||
-           statusCode === 6 || statusCode === '6' ||
-           statusCode === 7 || statusCode === '7' ||
-           statusCode === 8 || statusCode === '8';
+
+    return status === 'delivered' ||
+      status === 'delivered successfully' ||
+      status.includes('delivered') ||
+      statusCode === 6 || statusCode === '6' ||
+      statusCode === 7 || statusCode === '7' ||
+      statusCode === 8 || statusCode === '8';
   });
 
   deliveredShipments.forEach(shipment => {
     const date = shipment.parsedOrderDate || shipment.orderDate?.split('T')[0] || shipment.createdAt?.split('T')[0] || shipment.created_at?.split('T')[0];
     if (!date) return;
-    
+
     // Try different revenue field names
     let revenue = 0;
     if (shipment.total && shipment.total > 0) {
@@ -979,7 +1212,7 @@ function calculateShiprocketPerformanceData(shiprocketShipments, startDate, endD
     } else {
       revenue = 0; // No estimate - actual data only
     }
-    
+
     // Try different shipping cost field names
     let shippingCost = 0;
     if (shipment.totalCharges && shipment.totalCharges > 0) {
@@ -993,7 +1226,7 @@ function calculateShiprocketPerformanceData(shiprocketShipments, startDate, endD
     } else {
       shippingCost = 0; // No estimate - actual data only
     }
-    
+
     const existing = deliveredByDate.get(date);
     if (existing) {
       existing.revenue += revenue;
@@ -1014,18 +1247,18 @@ function calculateShiprocketPerformanceData(shiprocketShipments, startDate, endD
   // If no delivered shipments, create sample data from all shipments
   if (deliveredByDate.size === 0 && shiprocketShipments.length > 0) {
     console.log(`⚠️  No delivered shipments found, showing all shipments data (actual values only)`);
-    
+
     // Group all shipments by date for visualization
     const allShipmentsByDate = new Map();
-    
+
     shiprocketShipments.forEach(shipment => {
       const date = shipment.parsedOrderDate || shipment.createdAt?.split('T')[0];
       if (!date) return;
-      
+
       // Use actual revenue only (no estimates)
       const revenue = parseFloat(shipment.total || shipment.orderValue || shipment.codCharges || 0);
       const shippingCost = parseFloat(shipment.totalCharges || shipment.shippingCharges || 0);
-      
+
       const existing = allShipmentsByDate.get(date);
       if (existing) {
         existing.revenue += revenue;
@@ -1042,7 +1275,7 @@ function calculateShiprocketPerformanceData(shiprocketShipments, startDate, endD
         });
       }
     });
-    
+
     // Convert to array and sort
     const data = Array.from(allShipmentsByDate.values())
       .sort((a, b) => a.date.localeCompare(b.date))
@@ -1075,10 +1308,21 @@ function calculateShiprocketPerformanceData(shiprocketShipments, startDate, endD
   return data;
 }
 
+/**
+ * Calculates financial breakdown (Revenue vs Costs) specifically for Shiprocket.
+ * Used for the pie chart and list breakdown in the Shiprocket dashboard.
+ * @param {Array} orders - Shopify orders.
+ * @param {Array} products - Shopify products.
+ * @param {Array} metaInsights - Meta ads data.
+ * @param {Array} shiprocketShipments - Raw shipment data.
+ * @param {object} onboardingData - Manual product costs.
+ * @param {object} businessExpenses - Fixed business expenses.
+ * @returns {object} Object containing revenue, pieData array, and list array.
+ */
 function calculateShiprocketFinancialBreakdown(orders, products, metaInsights, shiprocketShipments, onboardingData, businessExpenses) {
   // Create product lookup map
   const productMap = new Map();
-  
+
   if (onboardingData?.step3?.productCosts) {
     onboardingData.step3.productCosts.forEach(p => {
       if (p.productId) {
@@ -1086,7 +1330,7 @@ function calculateShiprocketFinancialBreakdown(orders, products, metaInsights, s
       }
     });
   }
-  
+
   products.forEach(p => {
     if (p.productId && !productMap.has(p.productId.toString())) {
       productMap.set(p.productId.toString(), p.manufacturingCost || 0);
@@ -1097,13 +1341,13 @@ function calculateShiprocketFinancialBreakdown(orders, products, metaInsights, s
   const deliveredShipments = shiprocketShipments.filter(shipment => {
     const status = (shipment.status || '').toLowerCase();
     const statusCode = shipment.statusCode;
-    
-    return status === 'delivered' || 
-           status === 'delivered successfully' ||
-           status.includes('delivered') ||
-           statusCode === 6 || statusCode === '6' ||
-           statusCode === 7 || statusCode === '7' ||
-           statusCode === 8 || statusCode === '8';
+
+    return status === 'delivered' ||
+      status === 'delivered successfully' ||
+      status.includes('delivered') ||
+      statusCode === 6 || statusCode === '6' ||
+      statusCode === 7 || statusCode === '7' ||
+      statusCode === 8 || statusCode === '8';
   });
 
   // Calculate revenue and costs from delivered shipments only - SHIPROCKET DATA ONLY
@@ -1133,10 +1377,10 @@ function calculateShiprocketFinancialBreakdown(orders, products, metaInsights, s
     } else {
       shipmentRevenue = 0; // No estimate - actual data only
     }
-    
+
     if (shipmentRevenue > 0) {
       shiprocketRevenue += shipmentRevenue;
-      
+
       // Check if this is a prepaid order
       const paymentMethod = (shipment.paymentMethod || '').toLowerCase();
       if (paymentMethod === 'prepaid') {
@@ -1145,13 +1389,78 @@ function calculateShiprocketFinancialBreakdown(orders, products, metaInsights, s
     }
   });
 
-  // COGS not available from Shiprocket - requires product cost data
-  shiprocketCogs = 0;
+  // COGS - Calculate from delivered orders using onboarding product costs
+  console.log(`\n🔍 COGS CALCULATION for Financial Breakdown (Delivered Orders):`);
+  console.log(`   Delivered shipments: ${deliveredShipments.length}`);
+  console.log(`   Products available: ${products.length}`);
+  console.log(`   Onboarding data exists: ${!!onboardingData}`);
+
+  // Build product cost map from onboarding (primary) and products table (fallback)
+  const productCostMap = new Map();
+
+  // First, load from onboarding step3 (most accurate)
+  if (onboardingData && onboardingData.step3 && onboardingData.step3.productCosts) {
+    Object.entries(onboardingData.step3.productCosts).forEach(([productId, cost]) => {
+      const numericCost = parseFloat(cost) || 0;
+      if (numericCost > 0) {
+        productCostMap.set(productId.toString(), numericCost);
+        console.log(`   ✅ Onboarding: Product ${productId}: Cost = ₹${numericCost}`);
+      }
+    });
+  }
+
+  // Fallback to products table
+  products.forEach(p => {
+    const productId = p.productId?.toString();
+    if (productId && !productCostMap.has(productId) && p.manufacturingCost) {
+      const cost = parseFloat(p.manufacturingCost) || 0;
+      if (cost > 0) {
+        productCostMap.set(productId, cost);
+        console.log(`   📦 Products table: Product ${productId}: Cost = ₹${cost}`);
+      }
+    }
+  });
+
+  console.log(`   Total products with costs: ${productCostMap.size}`);
+
+  // Calculate COGS for delivered orders
+  deliveredShipments.forEach((shipment, index) => {
+    const channelOrderId = shipment.channelOrderId || shipment.channel_order_id || shipment.orderId;
+
+    if (!channelOrderId) return;
+
+    // Find matching Shopify order
+    const shopifyOrder = orders.find(o =>
+      o.name === channelOrderId ||
+      o.id?.toString() === channelOrderId?.toString() ||
+      o.orderNumber?.toString() === channelOrderId?.toString()
+    );
+
+    if (!shopifyOrder || !shopifyOrder.lineItems) return;
+
+    // Calculate COGS for this order's line items
+    let orderCogs = 0;
+    shopifyOrder.lineItems.forEach(item => {
+      const productId = item.product_id?.toString();
+      const quantity = item.quantity || 0;
+      const unitCost = productCostMap.get(productId) || 0;
+
+      orderCogs += unitCost * quantity;
+
+      if (index < 3 && unitCost > 0) {
+        console.log(`   Order ${channelOrderId}: Product ${productId} × ${quantity} = ₹${unitCost * quantity}`);
+      }
+    });
+
+    shiprocketCogs += orderCogs;
+  });
+
+  console.log(`   ✅ Total COGS (Delivered Orders): ₹${shiprocketCogs.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
 
   // If no delivered shipments, use all shipments (actual data only)
   if (deliveredShipments.length === 0 && shiprocketShipments.length > 0) {
     console.log(`⚠️  No delivered shipments, using all shipments for financial breakdown (actual data only)`);
-    
+
     shiprocketShipments.forEach(shipment => {
       const shipmentRevenue = parseFloat(shipment.total || shipment.orderValue || shipment.codCharges || 0);
       shiprocketRevenue += shipmentRevenue;
@@ -1160,11 +1469,11 @@ function calculateShiprocketFinancialBreakdown(orders, products, metaInsights, s
 
   // Other costs
   const adSpend = metaInsights.reduce((sum, insight) => sum + (insight.adSpend || 0), 0);
-  
+
   // Shipping cost calculation with multiple field names
   let shippingCost = deliveredShipments.reduce((sum, shipment) => {
     let cost = 0;
-    
+
     // Try different shipping cost field names
     if (shipment.totalCharges && shipment.totalCharges > 0) {
       cost = parseFloat(shipment.totalCharges);
@@ -1177,10 +1486,10 @@ function calculateShiprocketFinancialBreakdown(orders, products, metaInsights, s
     } else if (shipment.charges && shipment.charges > 0) {
       cost = parseFloat(shipment.charges);
     }
-    
+
     return sum + cost;
   }, 0);
-  
+
   // No estimates - use actual shipping cost only
   if (shippingCost === 0) {
     console.log(`⚠️  No shipping cost data found from Shiprocket`);
@@ -1189,7 +1498,7 @@ function calculateShiprocketFinancialBreakdown(orders, products, metaInsights, s
   // Business expenses
   const daysInPeriod = Math.ceil((new Date() - new Date(Date.now() - 30 * 24 * 60 * 60 * 1000)) / (1000 * 60 * 60 * 24));
   const monthlyMultiplier = daysInPeriod / 30;
-  
+
   const agencyFees = (businessExpenses.agencyFees || 0) * monthlyMultiplier;
   const rtoHandlingFees = (businessExpenses.rtoHandlingFees || 0) * monthlyMultiplier;
   const staffFees = (businessExpenses.staffFees || 0) * monthlyMultiplier;
@@ -1202,7 +1511,7 @@ function calculateShiprocketFinancialBreakdown(orders, products, metaInsights, s
   // If no revenue, create sample data for visualization
   if (shiprocketRevenue === 0) {
     console.log(`⚠️  No revenue data, creating sample financial breakdown`);
-    
+
     // Create sample data for visualization
     const sampleRevenue = 100000; // ₹1 lakh sample
     const sampleData = [
@@ -1211,7 +1520,7 @@ function calculateShiprocketFinancialBreakdown(orders, products, metaInsights, s
       { name: 'Shipping Cost', value: sampleRevenue * 0.1, color: '#1a4037' },
       { name: 'Business Expenses', value: sampleRevenue * 0.1, color: '#40916c' },
     ];
-    
+
     return {
       revenue: sampleRevenue,
       pieData: sampleData,
@@ -1228,7 +1537,7 @@ function calculateShiprocketFinancialBreakdown(orders, products, metaInsights, s
     { name: 'Staff & Operations', value: staffFees + officeRent, color: '#74c69d' },
     { name: 'Other Business Costs', value: rtoHandlingFees + otherBusinessExpenses, color: '#95d5b2' }
   ];
-  
+
   const pieData = allItems.filter(item => item.value > 0);
 
   // If no cost data, return empty (no estimates)
@@ -1250,477 +1559,343 @@ function calculateShiprocketFinancialBreakdown(orders, products, metaInsights, s
 
 // Calculation functions
 
+/**
+ * Calculates the daily portion of business expenses for a single day/order.
+ * Used to distribute monthly fixed costs (rent, staff) across daily performance data.
+ * @param {object} order - The specific order (used to calculate variable gateway fees).
+ * @param {object} businessExpenses - Monthly fixed expense configuration.
+ * @returns {number} valid daily expense amount.
+ */
 function calculateDailyBusinessExpenses(order, businessExpenses) {
   if (!businessExpenses) return 0;
-  
+
   // Monthly expenses converted to daily
   const dailyAgencyFees = (businessExpenses.agencyFees || 0) / 30;
   const dailyRtoHandlingFees = (businessExpenses.rtoHandlingFees || 0) / 30;
   const dailyStaffFees = (businessExpenses.staffFees || 0) / 30;
   const dailyOfficeRent = (businessExpenses.officeRent || 0) / 30;
   const dailyOtherExpenses = (businessExpenses.otherExpenses || 0) / 30;
-  
+
   // Payment gateway fees (percentage of PREPAID revenue only)
   let paymentGatewayFees = 0;
   if (order) {
     const gateway = (order.gateway || '').toLowerCase();
     const paymentMethod = (order.paymentMethod || '').toLowerCase();
-    
+
     // Consider as prepaid if gateway is not COD or cash_on_delivery
-    const isPrepaid = gateway !== 'cod' && 
-                     gateway !== 'cash_on_delivery' && 
-                     paymentMethod !== 'cod' &&
-                     paymentMethod !== 'cash_on_delivery';
-    
+    const isPrepaid = gateway !== 'cod' &&
+      gateway !== 'cash_on_delivery' &&
+      paymentMethod !== 'cod' &&
+      paymentMethod !== 'cash_on_delivery';
+
     if (isPrepaid) {
-      const revenue = parseFloat(order.totalPrice || order.subtotalPrice || 0);
+      const revenue = parseFloat(order.currentTotalPrice || order.totalPrice || 0);
       paymentGatewayFees = revenue * ((businessExpenses.paymentGatewayFeePercent || 2.5) / 100);
     }
   }
-  
+
   return dailyAgencyFees + dailyRtoHandlingFees + dailyStaffFees + dailyOfficeRent + dailyOtherExpenses + paymentGatewayFees;
 }
 
-function calculateSummary(orders, products, metaInsights, shiprocketShipments, onboardingData, businessExpenses) {
-  // Create product lookup map for O(1) access
-  const productMap = new Map();
-  
-  // Get product costs from onboarding (primary source)
-  if (onboardingData?.step3?.productCosts) {
-    onboardingData.step3.productCosts.forEach(p => {
-      if (p.productId) {
-        productMap.set(p.productId.toString(), parseFloat(p.cost) || 0);
-      }
-    });
-    console.log(`📦 Loaded ${productMap.size} product costs from onboarding`);
-  }
-  
-  // Fallback: Also check products table for manufacturingCost
-  products.forEach(p => {
-    if (p.productId && !productMap.has(p.productId.toString())) {
-      productMap.set(p.productId.toString(), p.manufacturingCost || 0);
-    }
-  });
-
-  // Calculate Shopify metrics ONLY for main dashboard
-  console.log(`📊 Main Dashboard - Calculating Shopify metrics only...`);
-  
-  // Filter valid Shopify orders (exclude refunded/cancelled)
-  const validOrders = orders.filter(order => {
-    const financialStatus = (order.financialStatus || '').toLowerCase();
-    return !(financialStatus === 'refunded' || financialStatus === 'voided' || financialStatus === 'cancelled');
-  });
-  
-  const totalOrders = validOrders.length;
-  const revenue = validOrders.reduce((sum, order) => {
-    return sum + parseFloat(order.totalPrice || order.subtotalPrice || 0);
-  }, 0);
-
-  // Calculate COGS from Shopify orders only
-  let cogs = 0;
-  console.log(`\n🔍 COGS CALCULATION DEBUG:`);
-  console.log(`   Products available: ${products.length}`);
-  console.log(`   ProductMap size: ${productMap.size}`);
-  console.log(`   Valid orders: ${validOrders.length}`);
-  
-  validOrders.forEach(order => {
-    (order.lineItems || []).forEach(item => {
-      const productId = item.product_id?.toString();
-      const unitCost = productMap.get(productId) || 0;
-      const quantity = item.quantity || 0;
-      const itemCogs = unitCost * quantity;
-      cogs += itemCogs;
-      
-      if (itemCogs > 0) {
-        console.log(`   ✅ Product ${productId}: ${quantity} × ₹${unitCost} = ₹${itemCogs}`);
-      } else {
-        console.log(`   ❌ Product ${productId}: No COGS data (unitCost: ${unitCost}, quantity: ${quantity})`);
-      }
-    });
-  });
-  
-  console.log(`   📊 Total COGS: ₹${cogs}`);
-
-  // Ad Spend (A) = Total amount spent on ads
-  const adSpend = metaInsights.reduce((sum, insight) => sum + (insight.adSpend || 0), 0);
-  console.log(`📊 Ad Spend Calculation: ${metaInsights.length} insights, Total: ₹${adSpend}`);
-
-  // Shipping Cost - Get actual from Shiprocket shipments (no estimates)
-  let shippingCost = 0;
-  if (shiprocketShipments && shiprocketShipments.length > 0) {
-    shippingCost = shiprocketShipments.reduce((sum, s) => {
-      return sum + parseFloat(s.totalCharges || s.shippingCharges || s.freight_charges || 0);
-    }, 0);
-  }
-
-  // Calculate prepaid revenue for payment gateway fees
-  const prepaidRevenue = validOrders.reduce((sum, order) => {
-    // Check if order is prepaid (not COD)
-    const gateway = (order.gateway || '').toLowerCase();
-    const paymentMethod = (order.paymentMethod || '').toLowerCase();
-    
-    // Consider as prepaid if gateway is not COD or cash_on_delivery
-    const isPrepaid = gateway !== 'cod' && 
-                     gateway !== 'cash_on_delivery' && 
-                     paymentMethod !== 'cod' &&
-                     paymentMethod !== 'cash_on_delivery';
-    
-    if (isPrepaid) {
-      return sum + parseFloat(order.totalPrice || order.subtotalPrice || 0);
-    }
-    return sum;
-  }, 0);
-
-  console.log(`💳 Payment Gateway Calculation: Total Revenue: ₹${revenue}, Prepaid Revenue: ₹${prepaidRevenue}`);
-
-  // Calculate Business Expenses (monthly expenses converted to period-based)
-  const daysInPeriod = Math.ceil((new Date() - new Date(Date.now() - 30 * 24 * 60 * 60 * 1000)) / (1000 * 60 * 60 * 24));
-  const monthlyMultiplier = daysInPeriod / 30;
-  
-  // Calculate RTO count from shiprocket shipments
-  let rtoCount = 0;
-  let inTransitCount = 0;
-  let deliveredCount = 0;
-  let deliveredRevenue = 0;
-  let inTransitRevenue = 0;
-  
-  if (shiprocketShipments && shiprocketShipments.length > 0) {
-    const getStatus = (s) => (s.status || s.shipmentStatus || '').toUpperCase();
-    const getStatusCode = (s) => parseInt(s.statusCode) || 0;
-    
-    // Count RTO orders
-    rtoCount = shiprocketShipments.filter(s => {
-      const status = getStatus(s);
-      const code = getStatusCode(s);
-      return status.includes('RTO') || code === 9;
-    }).length;
-    
-    // Count Delivered orders and calculate their revenue
-    const deliveredShipments = shiprocketShipments.filter(s => {
-      const status = getStatus(s);
-      const code = getStatusCode(s);
-      return (status === 'DELIVERED' || code === 6 || code === 7 || code === 8) &&
-             !status.includes('RTO');
-    });
-    
-    deliveredCount = deliveredShipments.length;
-    
-    // Calculate delivered revenue directly from shiprocket data (same as shiprocket dashboard)
-    deliveredRevenue = deliveredShipments.reduce((sum, shipment) => {
-      // Use order total from shiprocket data directly
-      const orderTotal = parseFloat(
-        shipment.total || 
-        shipment.orderValue || 
-        shipment.totalAmount || 
-        shipment.amount || 
-        shipment.order_total ||
-        0
-      );
-      return sum + orderTotal;
-    }, 0);
-    
-    // Count In-Transit orders and calculate their revenue
-    const inTransitShipments = shiprocketShipments.filter(s => {
-      const status = getStatus(s);
-      const code = getStatusCode(s);
-      return (status === 'IN TRANSIT' || status === 'OUT FOR DELIVERY' || 
-              status === 'SHIPPED' || status === 'PICKED UP' ||
-              status.includes('TRANSIT') || status.includes('OUT FOR') ||
-              code === 4 || code === 5) &&
-             !status.includes('DELIVERED') && !status.includes('RTO');
-    });
-    
-    inTransitCount = inTransitShipments.length;
-    
-    // Calculate in-transit revenue directly from shiprocket data
-    inTransitRevenue = inTransitShipments.reduce((sum, shipment) => {
-      const orderTotal = parseFloat(
-        shipment.total || 
-        shipment.orderValue || 
-        shipment.totalAmount || 
-        shipment.amount || 
-        shipment.order_total ||
-        0
-      );
-      return sum + orderTotal;
-    }, 0);
-  }
-  
-  // Calculate Delivered AOV
-  const deliveredAOV = deliveredCount > 0 ? (deliveredRevenue / deliveredCount) : 0;
-  
-  // Calculate Historical Delivery Success Rate
-  const totalHistoricalOrders = deliveredCount + rtoCount;
-  const historicalDeliveryRate = totalHistoricalOrders > 0 ? (deliveredCount / totalHistoricalOrders) : 0;
-  
-  // Calculate Expected Delivery
-  const expectedDelivery = Math.round(inTransitCount * historicalDeliveryRate);
-  
-  // Calculate Expected Revenue = Expected Delivered Orders × Delivered AOV
-  const expectedRevenue = expectedDelivery * deliveredAOV;
-  
-  // Determine Risk Level based on success rate
-  let riskLevel = 'Unknown';
-  let riskColor = 'gray';
-  if (historicalDeliveryRate >= 0.85) {
-    riskLevel = '✅ Low Risk';
-    riskColor = 'green';
-  } else if (historicalDeliveryRate >= 0.70) {
-    riskLevel = '⚠️ Medium Risk';
-    riskColor = 'yellow';
-  } else if (historicalDeliveryRate > 0) {
-    riskLevel = '🚨 High Risk';
-    riskColor = 'red';
-  }
-  
-  console.log(`📦 Money at Risk Calculation:`, {
-    inTransitCount,
-    deliveredCount,
-    deliveredRevenue: `₹${deliveredRevenue.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`,
-    deliveredAOV: `₹${deliveredAOV.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`,
-    rtoCount,
-    historicalDeliveryRate: `${(historicalDeliveryRate * 100).toFixed(2)}%`,
-    expectedDelivery,
-    expectedRevenue: `₹${expectedRevenue.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`,
-    riskLevel
-  });
-  
-  console.log(`📦 RTO Calculation: ${rtoCount} RTO orders found`);
-  
-  const agencyFees = (businessExpenses.agencyFees || 0) * monthlyMultiplier;
-  const rtoHandlingFeePerOrder = businessExpenses.rtoHandlingFees || 0;
-  const totalRtoHandlingFees = rtoCount * rtoHandlingFeePerOrder; // RTO count × fee per order
-  const staffFees = (businessExpenses.staffFees || 0) * monthlyMultiplier;
-  const officeRent = (businessExpenses.officeRent || 0) * monthlyMultiplier;
-  const otherBusinessExpenses = (businessExpenses.otherExpenses || 0) * monthlyMultiplier;
-  
-  // Payment Gateway Fees (percentage of PREPAID revenue only)
-  const paymentGatewayFees = prepaidRevenue * ((businessExpenses.paymentGatewayFeePercent || 2.5) / 100);
-  
-  // Fixed Costs (Monthly expenses) - NOT including RTO as it's variable
-  const fixedCosts = agencyFees + staffFees + officeRent + otherBusinessExpenses;
-  
-  const totalBusinessExpenses = agencyFees + totalRtoHandlingFees + staffFees + officeRent + otherBusinessExpenses + paymentGatewayFees;
-
-  // Profit Calculations (Based on Shopify Orders)
-  const grossProfit = revenue - cogs;
-  const netProfit = revenue - (cogs + adSpend + shippingCost + totalBusinessExpenses);
-  
-  // Derived Metrics (Based on Shopify Data)
-  const grossProfitMargin = revenue > 0 ? (grossProfit / revenue) * 100 : 0;
-  const netProfitMargin = revenue > 0 ? (netProfit / revenue) * 100 : 0;
-  const aov = totalOrders > 0 ? revenue / totalOrders : 0;
-  const cpp = totalOrders > 0 ? adSpend / totalOrders : 0;
-  const roas = adSpend > 0 ? revenue / adSpend : 0;
-  const poas = adSpend > 0 ? netProfit / adSpend : 0;
-  const totalCosts = cogs + adSpend + shippingCost + totalBusinessExpenses;
-
-  console.log(`📊 Shopify Summary Calculations:`, {
-    revenue, 
-    prepaidRevenue,
-    cogs, 
-    adSpend, 
-    shippingCost,
-    paymentGatewayFees,
-    rtoCount,
-    rtoHandlingFeePerOrder,
-    totalRtoHandlingFees,
-    fixedCosts,
-    totalBusinessExpenses,
-    grossProfit, 
-    netProfit,
-    grossProfitMargin: `${grossProfitMargin.toFixed(2)}%`,
-    netProfitMargin: `${netProfitMargin.toFixed(2)}%`,
-    aov, 
-    roas: roas.toFixed(2)
-  });
-
-  return [
-    // Shopify Metrics Only
-    { title: 'Total Orders', value: totalOrders.toLocaleString('en-IN'), formula: 'Total valid Shopify orders in date range' },
-    { title: 'Revenue', value: `₹${revenue.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`, formula: 'Total revenue from all Shopify orders' },
-    
-    // Cost Breakdown
-    { title: 'COGS', value: `₹${cogs.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`, formula: 'Cost of Goods Sold for Shopify orders' },
-    { title: 'Ad Spend', value: `₹${adSpend.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`, formula: 'Total marketing spend from Meta' },
-    { title: 'Shipping Cost', value: shippingCost > 0 ? `₹${shippingCost.toLocaleString('en-IN', { maximumFractionDigits: 0 })}` : '--', formula: 'Actual shipping cost from Shiprocket' },
-    { title: 'Shipping Per Order', value: shippingCost > 0 && totalOrders > 0 ? `₹${(shippingCost / totalOrders).toLocaleString('en-IN', { maximumFractionDigits: 0 })}` : '--', formula: 'Shipping Cost / Total Orders' },
-    { title: 'Business Expenses', value: `₹${totalBusinessExpenses.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`, formula: 'Agency fees + RTO + Gateway + Staff + Rent + Other' },
-    
-    // New Cost Leakage Fields
-    { title: 'RTO Handling', value: `₹${totalRtoHandlingFees.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`, formula: `${rtoCount} RTO orders × ₹${rtoHandlingFeePerOrder} per order` },
-    { title: 'Gateway Fees', value: `₹${paymentGatewayFees.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`, formula: `${businessExpenses.paymentGatewayFeePercent || 2.5}% of ₹${prepaidRevenue.toLocaleString('en-IN', { maximumFractionDigits: 0 })} prepaid revenue` },
-    { title: 'Fixed Costs', value: `₹${fixedCosts.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`, formula: `Agency (₹${agencyFees.toFixed(0)}) + Staff (₹${staffFees.toFixed(0)}) + Rent (₹${officeRent.toFixed(0)}) + Other (₹${otherBusinessExpenses.toFixed(0)})` },
-    
-    // Money at Risk (Pending) Fields
-    { title: 'In-Transit Orders', value: inTransitCount.toLocaleString('en-IN'), formula: 'Orders currently in transit' },
-    { title: 'Expected Delivery', value: expectedDelivery.toLocaleString('en-IN'), formula: `${inTransitCount} orders × ${(historicalDeliveryRate * 100).toFixed(1)}% success rate` },
-    { title: 'Expected Revenue', value: `₹${expectedRevenue.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`, formula: `${expectedDelivery} expected deliveries × ₹${deliveredAOV.toLocaleString('en-IN', { maximumFractionDigits: 0 })} delivered AOV` },
-    { title: 'Risk Level', value: riskLevel, riskColor: riskColor, formula: `Based on ${(historicalDeliveryRate * 100).toFixed(1)}% historical delivery rate (${deliveredCount} delivered / ${totalHistoricalOrders} total)` },
-    
-    // Profit Metrics
-    { title: 'Net Profit', value: `₹${netProfit.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`, formula: 'Revenue − (COGS + Ad Spend + Shipping + Business Expenses)' },
-    { title: 'Gross Profit', value: `₹${grossProfit.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`, formula: 'Revenue − COGS' },
-    
-    // Margin Metrics
-    { title: 'Gross Profit Margin', value: `${grossProfitMargin.toFixed(2)}%`, formula: '(Gross Profit / Revenue) × 100' },
-    { title: 'Net Profit Margin', value: `${netProfitMargin.toFixed(2)}%`, formula: '(Net Profit / Revenue) × 100' },
-    { title: 'Net Profit Per Order', value: `₹${totalOrders > 0 ? (netProfit / totalOrders).toLocaleString('en-IN', { maximumFractionDigits: 0 }) : '0'}`, formula: 'Net Profit / Total Orders' },
-    
-    // Marketing Metrics
-    { title: 'ROAS', value: roas.toFixed(2), formula: 'Revenue ÷ Ad Spend' },
-    { title: 'POAS', value: poas.toFixed(2), formula: 'Net Profit ÷ Ad Spend' },
-    
-    // Order Metrics
-    { title: 'AOV', value: `₹${aov.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`, formula: 'Revenue ÷ Total Orders' },
-    { title: 'CPP', value: `₹${cpp.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`, formula: 'Ad Spend ÷ Total Orders' }
-  ];
-}
-
-function calculatePerformanceData(orders, startDate, endDate, businessExpenses) {
-  if (!orders || orders.length === 0) {
+/**
+ * Generates daily performance data for Shopify orders.
+ * Used for the performance chart in the main dashboard.
+ * @param {Array} shopifyOrders - Shopify orders.
+ * @param {string} startDate - Start date (YYYY-MM-DD).
+ * @param {string} endDate - End date (YYYY-MM-DD).
+ * @param {object} businessExpenses - Business expense configuration.
+ * @returns {Array} Array of daily data points (revenue, costs, profit) sorted by date.
+ */
+function calculatePerformanceData(shopifyOrders, startDate, endDate, businessExpenses) {
+  if (!shopifyOrders || shopifyOrders.length === 0) {
     return [];
   }
 
-  // Optimize: Use Map for O(1) lookups
+  // Group orders by date
   const ordersByDate = new Map();
-  
-  // Single pass through orders - but use Shopify data for chart since we need daily breakdown
-  // Note: Shiprocket data doesn't have daily breakdown, so we use Shopify for chart visualization
-  // but the main metrics are calculated from Shiprocket delivered orders
-  for (const order of orders) {
-    const date = order.createdAt?.split('T')[0];
-    if (!date) continue;
-    
-    // Skip cancelled, refunded, or voided orders to match Shopify's revenue calculation
-    const financialStatus = (order.financialStatus || '').toLowerCase();
-    if (financialStatus === 'refunded' || financialStatus === 'voided' || financialStatus === 'cancelled') {
-      continue; // Skip this order from chart data
-    }
-    
-    const existing = ordersByDate.get(date);
-    // Use totalPrice to match Shopify's total sales
-    const revenue = parseFloat(order.totalPrice || order.subtotalPrice || 0);
-    
-    // Calculate business expenses for this order (daily portion)
-    const dailyBusinessExpenses = calculateDailyBusinessExpenses(order, businessExpenses);
-    
-    // Calculate actual costs from available data (no estimates)
-    // Get COGS from product costs if available
-    let orderCogs = 0;
-    (order.lineItems || []).forEach(item => {
-      const productId = item.product_id?.toString();
-      // COGS would need to come from onboarding data - for now use 0
-      orderCogs += 0;
-    });
-    
-    const totalCosts = orderCogs + dailyBusinessExpenses;
-    const netProfit = revenue - totalCosts;
-    
+
+  // Filter valid orders (exclude cancelled/voided)
+  const validOrders = shopifyOrders.filter(order => {
+    const status = (order.financialStatus || '').toLowerCase();
+    return status !== 'voided' && status !== 'cancelled';
+  });
+
+  validOrders.forEach(order => {
+    const dateStr = (order.createdAt || order.processedAt || '').split('T')[0];
+    if (!dateStr) return;
+
+    // Calculate order revenue using the standard formula
+    const grossSales = parseFloat(order.currentSubtotalPrice || order.subtotalPrice || 0) +
+      parseFloat(order.currentTotalDiscounts || order.totalDiscounts || 0);
+    const discounts = parseFloat(order.currentTotalDiscounts || order.totalDiscounts || 0);
+    const returns = parseFloat(order.totalRefunded || 0);
+    const netSales = grossSales - discounts - returns;
+    const shipping = parseFloat(order.totalShippingPrice || order.shippingLines?.[0]?.price || 0);
+    const taxes = parseFloat(order.currentTotalTax || order.totalTax || 0);
+    const duties = parseFloat(order.currentTotalDutiesSet?.shopMoney?.amount || order.totalDutiesSet?.shopMoney?.amount || 0);
+    const fees = parseFloat(order.currentTotalAdditionalFeesSet?.shopMoney?.amount || order.totalAdditionalFeesSet?.shopMoney?.amount || 0);
+
+    const revenue = netSales + shipping + taxes + duties + fees;
+
+    const existing = ordersByDate.get(dateStr);
     if (existing) {
       existing.revenue += revenue;
-      existing.totalCosts += totalCosts;
-      existing.netProfit += netProfit;
       existing.orders += 1;
     } else {
-      ordersByDate.set(date, {
-        date,
+      ordersByDate.set(dateStr, {
+        date: dateStr,
         revenue,
-        totalCosts,
-        netProfit,
         orders: 1
       });
     }
-  }
+  });
 
-  // Convert to array and sort
+  // Calculate daily business expenses (distributed evenly across days)
+  const daysCount = ordersByDate.size || 1;
+  const monthlyExpenses =
+    (businessExpenses.agencyFees || 0) +
+    (businessExpenses.rtoHandlingFees || 0) +
+    (businessExpenses.staffFees || 0) +
+    (businessExpenses.officeRent || 0) +
+    (businessExpenses.otherExpenses || 0);
+  const dailyExpenses = monthlyExpenses / 30;
+
+  // Convert to array and add cost calculations
   const data = Array.from(ordersByDate.values())
     .sort((a, b) => a.date.localeCompare(b.date))
-    .map(item => ({
-      name: new Date(item.date).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }),
-      revenue: Math.round(item.revenue),
-      totalCosts: Math.round(item.totalCosts),
-      netProfit: Math.round(item.netProfit),
-      netProfitMargin: item.revenue > 0 ? Math.round((item.netProfit / item.revenue) * 100) : 0,
-      orders: item.orders
-    }));
+    .map(item => {
+      // Estimate daily costs (can be enhanced with actual COGS)
+      const estimatedCosts = dailyExpenses + (item.revenue * 0.02); // 2% gateway fees estimate
+      const netProfit = item.revenue - estimatedCosts;
 
-  console.log(`📊 Performance data: ${data.length} data points (Note: Chart shows Shopify daily data for visualization, main metrics use Shiprocket delivered orders)`);
+      return {
+        name: new Date(item.date).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }),
+        revenue: Math.round(item.revenue),
+        totalCosts: Math.round(estimatedCosts),
+        netProfit: Math.round(netProfit),
+        netProfitMargin: item.revenue > 0 ? Math.round((netProfit / item.revenue) * 100) : 0,
+        orders: item.orders
+      };
+    });
+
+  console.log(`📊 Performance data: ${data.length} data points from ${validOrders.length} orders`);
   return data;
 }
 
-function calculateFinancialBreakdown(orders, products, metaInsights, shiprocketShipments, onboardingData, businessExpenses) {
-  // Create product lookup map - use onboarding data first
-  const productMap = new Map();
-  
-  // Get product costs from onboarding (primary source)
-  if (onboardingData?.step3?.productCosts) {
-    onboardingData.step3.productCosts.forEach(p => {
-      if (p.productId) {
-        productMap.set(p.productId.toString(), parseFloat(p.cost) || 0);
-      }
+/**
+ * Calculates the main dashboard summary metrics (Shopify focus).
+ * Includes Total Revenue, Net Profit, Ad Spend, and RTO metrics.
+ * @param {Array} orders - Shopify orders.
+ * @param {Array} products - Shopify products.
+ * @param {Array} metaInsights - Meta ads data.
+ * @param {Array} shiprocketShipments - Shiprocket shipments (for RTO/Shipping costs).
+ * @param {object} onboardingData - Product costs.
+ * @param {object} businessExpenses - Fixed expenses.
+ * @returns {Array} Array of summary cards for the dashboard.
+ */
+/**
+ * Calculates the main dashboard summary metrics (Shopify focus).
+ * Includes Total Revenue, Net Profit, Ad Spend, and RTO metrics.
+ * OPTIMIZED: Uses pre-processed data.
+ * @param {Array} validOrders - Pre-filtered valid Shopify orders.
+ * @param {Array} uniqueOrders - Deduplicated Shopify orders (for total counts).
+ * @param {Map} productMap - Pre-computed product cost map.
+ * @param {Array} metaInsights - Meta ads data.
+ * @param {Array} shiprocketShipments - Shiprocket shipments (for RTO/Shipping costs).
+ * @param {object} businessExpenses - Fixed expenses.
+ * @returns {Array} Array of summary cards for the dashboard.
+ */
+function calculateSummary(validOrders, uniqueOrders, productMap, metaInsights, shiprocketShipments, businessExpenses) {
+
+  // console.log(`📦 Loaded ${productMap.size} product costs from onboarding`);
+
+  // Count excluded orders separately
+  const cancelledOrders = uniqueOrders.length - validOrders.length;
+
+  /* 
+  // Optional: Detailed Status Breakdown (Can be enabled for debugging)
+  const statusBreakdown = {};
+  uniqueOrders.forEach(order => {
+    const status = order.financialStatus || 'unknown';
+    statusBreakdown[status] = (statusBreakdown[status] || 0) + 1;
+  });
+  console.log(`\n📊 Financial Status Breakdown (All Orders):`, statusBreakdown);
+  */
+
+  const totalOrders = validOrders.length;
+
+  // Calculate revenue using Shopify's EXACT formula
+  // Total Sales = (Gross Sales - Discounts - Returns) + Shipping Charges + Taxes
+  // Where:
+  // - Gross Sales = currentSubtotalPrice (product revenue after adjustments)
+  // - Discounts = currentTotalDiscounts
+  // - Returns = totalRefunded (amount refunded to customers)
+  // - Shipping Charges = totalShippingPrice
+  // - Taxes = currentTotalTax
+
+  let grossSales = 0;
+  let totalDiscounts = 0;
+  let totalReturns = 0;
+  let totalShipping = 0;
+  let totalTaxes = 0;
+  let totalDuties = 0;
+  let totalAdditionalFees = 0;
+
+  validOrders.forEach(order => {
+    // Gross Sales (subtotal - product prices)
+    grossSales += parseFloat(order.currentSubtotalPrice || 0) + parseFloat(order.currentTotalDiscounts || order.totalDiscounts || 0);
+
+    // Discounts
+    totalDiscounts += parseFloat(order.currentTotalDiscounts || order.totalDiscounts || 0);
+
+    // Returns (refunded amount)
+    totalReturns += parseFloat(order.totalRefunded || 0);
+
+    // Shipping Charges
+    totalShipping += parseFloat(order.totalShippingPrice || order.shippingLines?.[0]?.price || 0);
+
+    // Taxes
+    totalTaxes += parseFloat(order.currentTotalTax || order.totalTax || 0);
+
+    // Duties (if available) - default to 0 check both common paths
+    const duties = parseFloat(order.currentTotalDutiesSet?.shopMoney?.amount || order.totalDutiesSet?.shopMoney?.amount || 0);
+    totalDuties += duties;
+
+    // Additional Fees (if available)
+    const fees = parseFloat(order.currentTotalAdditionalFeesSet?.shopMoney?.amount || order.totalAdditionalFeesSet?.shopMoney?.amount || 0);
+    totalAdditionalFees += fees;
+  });
+
+  // Calculate Net Sales = Gross Sales - Discounts - Returns
+  const netSales = grossSales - totalDiscounts - totalReturns;
+
+  // Calculate Total Revenue = Net Sales + Shipping + Duties + Additional Fees + Taxes
+  const revenue = netSales + totalShipping + totalDuties + totalAdditionalFees + totalTaxes;
+
+  console.log(`   1. Gross Sales Calculation:`);
+  console.log(`      Gross Sales: ₹${grossSales.toLocaleString('en-IN', { maximumFractionDigits: 0 })} (Subtotal + Discounts)`);
+
+  console.log(`   2. Net Sales Calculation:`);
+  console.log(`      Gross Sales:    ₹${grossSales.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
+  console.log(`      - Discounts:    ₹${totalDiscounts.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
+  console.log(`      - Returns:      ₹${totalReturns.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
+  console.log(`      = Net Sales:    ₹${netSales.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`);
+
+  console.log(`   3. Total Revenue Calculation:`);
+  console.log(`      Net Sales:      ₹${netSales.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`);
+  console.log(`      + Shipping:     ₹${totalShipping.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`);
+  console.log(`      + Duties:       ₹${totalDuties.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`);
+  console.log(`      + Add. Fees:    ₹${totalAdditionalFees.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`);
+  console.log(`      + Taxes:        ₹${totalTaxes.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`);
+  console.log(`      = Total Sales:  ₹${revenue.toLocaleString('en-IN', { maximumFractionDigits: 2 })} ⭐`);
+
+  // Calculate Payment Type Breakdown (Prepaid vs COD)
+  const prepaidGateways = ['shopify_payments', 'razorpay', 'payu', 'stripe', 'paypal', 'phonepe', 'paytm', 'gpay'];
+  const validPrepaidOrders = validOrders.filter(order => {
+    const gateway = (order.gateway || order.paymentMethod || '').toLowerCase();
+    return prepaidGateways.some(pg => gateway.includes(pg)) || gateway.includes('prepaid');
+  });
+  const validCodOrders = validOrders.filter(order => {
+    const gateway = (order.gateway || order.paymentMethod || '').toLowerCase();
+    return gateway.includes('cod') || gateway.includes('cash');
+  });
+  const validCodOrdersCount = validCodOrders.length;
+
+  // Calculate prepaid metrics
+  let prepaidGrossSales = 0;
+  let prepaidNetSales = 0;
+  let prepaidRevenue = 0;
+  validPrepaidOrders.forEach(order => {
+    const orderGross = parseFloat(order.currentSubtotalPrice || 0) + parseFloat(order.currentTotalDiscounts || order.totalDiscounts || 0);
+    const orderDiscount = parseFloat(order.currentTotalDiscounts || order.totalDiscounts || 0);
+    const orderReturns = parseFloat(order.totalRefunded || 0);
+    const orderNet = orderGross - orderDiscount - orderReturns;
+    const orderShipping = parseFloat(order.totalShippingPrice || order.shippingLines?.[0]?.price || 0);
+    const orderTax = parseFloat(order.currentTotalTax || order.totalTax || 0);
+    const orderDuties = parseFloat(order.currentTotalDutiesSet?.shopMoney?.amount || order.totalDutiesSet?.shopMoney?.amount || 0);
+    const orderFees = parseFloat(order.currentTotalAdditionalFeesSet?.shopMoney?.amount || order.totalAdditionalFeesSet?.shopMoney?.amount || 0);
+
+    prepaidGrossSales += orderGross;
+    prepaidNetSales += orderNet;
+    prepaidRevenue += orderNet + orderShipping + orderTax + orderDuties + orderFees;
+  });
+
+  // Calculate COD metrics
+  let codRevenue = 0;
+  validCodOrders.forEach(order => {
+    const orderGross = parseFloat(order.currentSubtotalPrice || 0) + parseFloat(order.currentTotalDiscounts || order.totalDiscounts || 0);
+    const orderDiscount = parseFloat(order.currentTotalDiscounts || order.totalDiscounts || 0);
+    const orderReturns = parseFloat(order.totalRefunded || 0);
+    const orderNet = orderGross - orderDiscount - orderReturns;
+    const orderShipping = parseFloat(order.totalShippingPrice || order.shippingLines?.[0]?.price || 0);
+    const orderTax = parseFloat(order.currentTotalTax || order.totalTax || 0);
+    const orderDuties = parseFloat(order.currentTotalDutiesSet?.shopMoney?.amount || order.totalDutiesSet?.shopMoney?.amount || 0);
+    const orderFees = parseFloat(order.currentTotalAdditionalFeesSet?.shopMoney?.amount || order.totalAdditionalFeesSet?.shopMoney?.amount || 0);
+
+    codRevenue += orderNet + orderShipping + orderTax + orderDuties + orderFees;
+  });
+
+  // Calculate COGS (Cost of Goods Sold) from product costs
+  let cogs = 0;
+  validOrders.forEach(order => {
+    if (order.lineItems) {
+      order.lineItems.forEach(item => {
+        const productId = item.productId?.toString() || item.product_id?.toString();
+        const cost = productMap.get(productId) || 0;
+        const quantity = parseInt(item.quantity || 1);
+        cogs += cost * quantity;
+      });
+    }
+  });
+
+  // Calculate Ad Spend from Meta Insights
+  const adSpend = metaInsights.reduce((sum, insight) => sum + parseFloat(insight.adSpend || insight.spend || 0), 0);
+
+  console.log(`   4. Payment Breakdown (Source for Gateway Fees):`);
+  console.log(`      Prepaid Orders: ${validPrepaidOrders.length} (Revenue: ₹${prepaidRevenue.toLocaleString('en-IN', { maximumFractionDigits: 0 })})`);
+  console.log(`         - Gross Sales:  ₹${prepaidGrossSales.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
+  console.log(`         - Net Sales:    ₹${prepaidNetSales.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
+  console.log(`      COD Orders:     ${validCodOrdersCount} (Revenue: ₹${codRevenue.toLocaleString('en-IN', { maximumFractionDigits: 0 })})`);
+
+
+  console.log(`   Total Orders: ${totalOrders}`);
+  console.log(`   Average Order Value: ₹${totalOrders > 0 ? (revenue / totalOrders).toLocaleString('en-IN', { maximumFractionDigits: 0 }) : 0}`);
+
+  // Debug: Compare with currentTotalPrice
+  const currentTotalPriceSum = validOrders.reduce((sum, o) => sum + parseFloat(o.currentTotalPrice || 0), 0);
+  const difference = currentTotalPriceSum - revenue;
+
+  console.log(`\n🔍 Comparison with currentTotalPrice:`);
+  console.log(`   currentTotalPrice sum: ₹${currentTotalPriceSum.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`);
+  console.log(`   Manual calculation: ₹${revenue.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`);
+  console.log(`   Difference: ₹${difference.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`);
+
+  console.log(`\n📊 ========== REVENUE CALCULATION DEBUG ==========`);
+  console.log(`📊 Order & Revenue Summary:`);
+  console.log(`   Total Shopify orders (all): ${uniqueOrders.length}`);
+  console.log(`   Cancelled/Voided orders: ${cancelledOrders}`);
+  console.log(`   Valid orders (excluding cancelled): ${totalOrders}`);
+  console.log(`   Revenue from valid orders: ₹${revenue.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
+  console.log(`================================================\n`);
+
+  // Show orders with significant differences
+  const ordersWithDifferences = validOrders.filter(order => {
+    const currentTotal = parseFloat(order.currentTotalPrice || 0);
+    const total = parseFloat(order.totalPrice || 0);
+    return Math.abs(currentTotal - total) > 10; // More than ₹10 difference
+  });
+
+  if (ordersWithDifferences.length > 0) {
+    console.log(`\n⚠️  Found ${ordersWithDifferences.length} orders with significant differences (>₹10):`);
+    ordersWithDifferences.slice(0, 10).forEach((order, idx) => {
+      const currentTotal = parseFloat(order.currentTotalPrice || 0);
+      const total = parseFloat(order.totalPrice || 0);
+      const diff = currentTotal - total;
+      console.log(`   ${idx + 1}. Order ${order.name}: Diff = ₹${diff.toFixed(2)} (Current: ₹${currentTotal.toFixed(2)}, Original: ₹${total.toFixed(2)})`);
     });
   }
-  
-  // Fallback to products table
-  products.forEach(p => {
-    if (p.productId && !productMap.has(p.productId.toString())) {
-      productMap.set(p.productId.toString(), p.manufacturingCost || 0);
-    }
-  });
-  
-  // ===== Calculate revenue from Shopify orders ONLY =====
-  let revenue = 0;
-  let cogs = 0;
-  let orderCount = 0;
-  
-  console.log(`� FFinancial Breakdown - Calculating from Shopify orders only...`);
-  
-  // Filter valid Shopify orders (exclude refunded/cancelled)
-  const validOrders = orders.filter(order => {
-    const financialStatus = (order.financialStatus || '').toLowerCase();
-    return !(financialStatus === 'refunded' || financialStatus === 'voided' || financialStatus === 'cancelled');
-  });
-  
-  // Calculate revenue and COGS from Shopify orders
-  validOrders.forEach(order => {
-    const orderRevenue = parseFloat(order.totalPrice || order.subtotalPrice || 0);
-    revenue += orderRevenue;
-    orderCount++;
-    
-    // Calculate COGS for this order
-    (order.lineItems || []).forEach(item => {
-      const productId = item.product_id?.toString();
-      const unitCost = productMap.get(productId) || 0;
-      const quantity = item.quantity || 0;
-      cogs += unitCost * quantity;
-    });
-  });
-  
-  // Calculate prepaid revenue for payment gateway fees
-  const prepaidRevenue = validOrders.reduce((sum, order) => {
-    // Check if order is prepaid (not COD)
-    const gateway = (order.gateway || '').toLowerCase();
-    const paymentMethod = (order.paymentMethod || '').toLowerCase();
-    
-    // Consider as prepaid if gateway is not COD or cash_on_delivery
-    const isPrepaid = gateway !== 'cod' && 
-                     gateway !== 'cash_on_delivery' && 
-                     paymentMethod !== 'cod' &&
-                     paymentMethod !== 'cash_on_delivery';
-    
-    if (isPrepaid) {
-      return sum + parseFloat(order.totalPrice || order.subtotalPrice || 0);
-    }
-    return sum;
-  }, 0);
-  
-  console.log(`📊 Financial Breakdown - Shopify Orders Revenue: ₹${revenue}, Prepaid: ₹${prepaidRevenue} from ${orderCount} orders`);
-  
-  // Ad Spend (A) = Total marketing spend
-  const adSpend = metaInsights.reduce((sum, insight) => sum + (insight.adSpend || 0), 0);
-  console.log(`📊 Financial Breakdown - Ad Spend: ${metaInsights.length} insights, Total: ₹${adSpend}`);
-  
+
+
   // Shipping Cost - Get actual from Shiprocket (no estimates)
   let shippingCost = 0;
   if (shiprocketShipments && shiprocketShipments.length > 0) {
@@ -1728,77 +1903,152 @@ function calculateFinancialBreakdown(orders, products, metaInsights, shiprocketS
       return sum + parseFloat(s.totalCharges || s.shippingCharges || s.freight_charges || 0);
     }, 0);
   }
-  
+
   // Calculate Business Expenses (based on Shopify revenue)
   const daysInPeriod = Math.ceil((new Date() - new Date(Date.now() - 30 * 24 * 60 * 60 * 1000)) / (1000 * 60 * 60 * 24));
   const monthlyMultiplier = daysInPeriod / 30;
-  
+
   const agencyFees = (businessExpenses.agencyFees || 0) * monthlyMultiplier;
   const rtoHandlingFees = (businessExpenses.rtoHandlingFees || 0) * monthlyMultiplier;
   const staffFees = (businessExpenses.staffFees || 0) * monthlyMultiplier;
   const officeRent = (businessExpenses.officeRent || 0) * monthlyMultiplier;
   const otherBusinessExpenses = (businessExpenses.otherExpenses || 0) * monthlyMultiplier;
   const paymentGatewayFees = prepaidRevenue * ((businessExpenses.paymentGatewayFeePercent || 2.5) / 100);
-  
-  const totalBusinessExpenses = agencyFees + rtoHandlingFees + staffFees + officeRent + otherBusinessExpenses + paymentGatewayFees;
-  
-  console.log(`📊 Financial Breakdown - Shopify Revenue: ${revenue}, COGS: ${cogs}, Ad Spend: ${adSpend}, Shipping: ${shippingCost}, Business Expenses: ${totalBusinessExpenses}`);
-  
-  // If no revenue AND no costs, return empty pie data to avoid NaN errors
-  if (revenue === 0 && cogs === 0 && adSpend === 0 && shippingCost === 0 && totalBusinessExpenses === 0) {
-    console.log(`⚠️  No financial data - returning empty pie chart`);
-    return {
-      revenue: 0,
-      pieData: [],
-      list: []
-    };
-  }
-  
-  console.log(`   COGS: ${cogs}, Marketing: ${adSpend}, Shipping: ${shippingCost}, Business Expenses: ${totalBusinessExpenses}`);
-  
-  // Only include items with value > 0 to avoid NaN in charts
-  const allItems = [
-    { name: 'Product Cost (COGS)', value: cogs, color: '#0d2923' },
-    { name: 'Marketing (Ad Spend)', value: adSpend, color: '#2d6a4f' },
-    { name: 'Shipping Cost', value: shippingCost, color: '#1a4037' },
-    { name: 'Agency Fees', value: agencyFees, color: '#40916c' },
-    { name: 'Payment Gateway', value: paymentGatewayFees, color: '#52b788' },
-    { name: 'Staff & Operations', value: staffFees + officeRent, color: '#74c69d' },
-    { name: 'Other Business Costs', value: rtoHandlingFees + otherBusinessExpenses, color: '#95d5b2' }
-  ];
-  
-  const pieData = allItems.filter(item => item.value > 0);
-  
-  console.log(`   Pie data items: ${pieData.length} (filtered from ${allItems.length})`);
 
-  return {
-    revenue: revenue, // Use Shopify revenue for pie chart center
-    pieData,
-    list: pieData
-  };
+  const totalBusinessExpenses = agencyFees + rtoHandlingFees + staffFees + officeRent + otherBusinessExpenses + paymentGatewayFees;
+
+  console.log(`📊 Financial Breakdown - Shopify Revenue: ${revenue}, COGS: ${cogs}, Ad Spend: ${adSpend}, Shipping: ${shippingCost}, Business Expenses: ${totalBusinessExpenses}`);
+
+  // Calculate Net Profit
+  const netProfit = revenue - cogs - adSpend - shippingCost - totalBusinessExpenses;
+  const netProfitMargin = revenue > 0 ? (netProfit / revenue) * 100 : 0;
+  const netProfitPerOrder = totalOrders > 0 ? netProfit / totalOrders : 0;
+
+  // Calculate Meta ROAS (using Meta's attributed revenue from conversion tracking)
+  const metaRevenue = metaInsights.reduce((sum, i) => sum + (i.metaRevenue || 0), 0);
+  const metaROAS = adSpend > 0 && metaRevenue > 0 ? metaRevenue / adSpend : 0;
+  
+  // Blended ROAS (using total Shopify revenue - includes all channels)
+  const blendedROAS = adSpend > 0 ? revenue / adSpend : 0;
+  
+  // Use Meta ROAS if available (more accurate), otherwise use blended
+  const roas = metaRevenue > 0 ? metaROAS : blendedROAS;
+  const poas = adSpend > 0 ? netProfit / adSpend : 0;
+
+  console.log(`📊 ROAS Calculation:`, {
+    metaRevenue,
+    metaROAS: metaROAS.toFixed(2),
+    blendedROAS: blendedROAS.toFixed(2),
+    finalROAS: roas.toFixed(2),
+    usingMetaROAS: metaRevenue > 0
+  });
+
+  // RTO Logic (from Shiprocket)
+  const rtoCount = shiprocketShipments ? shiprocketShipments.filter(s => (s.status || '').toLowerCase().includes('rto')).length : 0;
+  const inTransitCount = shiprocketShipments ? shiprocketShipments.filter(s =>
+    !['delivered', 'rto', 'cancelled', 'lost'].some(st => (s.status || '').toLowerCase().includes(st))
+  ).length : 0;
+
+  // RTO Revenue Lost (Estimate: AOV * RTO Count)
+  const rtoRevenueLost = rtoCount * (totalOrders > 0 ? revenue / totalOrders : 0);
+
+  // Risk Level
+  let riskLevel = 'green';
+  let riskValue = 'Low Risk';
+  if (netProfit < 0) {
+    riskLevel = 'red';
+    riskValue = 'High Risk';
+  } else if (poas > 0 && poas < 1) {
+    riskLevel = 'yellow';
+    riskValue = 'Medium Risk';
+  }
+
+  // Determine decision based on stats
+  let decision = 'Scale Carefully';
+  let decisionColor = 'text-yellow-400';
+  if (poas > 2) { decision = 'Scale Aggressively'; decisionColor = 'text-emerald-400'; }
+  else if (poas < 1) { decision = 'Stop Scaling'; decisionColor = 'text-red-500'; }
+
+  return [
+    { title: 'Revenue Generated', value: `₹${revenue.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`, subtitle: 'Gross - Discounts - Returns' },
+    { title: 'Net Profit', value: `₹${netProfit.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`, subtitle: 'After all expenses', formula: 'Revenue - COGS - Ad Spend - Shipping - Business Expenses' },
+    { title: 'Net Profit Margin', value: `${netProfitMargin.toFixed(2)}%`, formula: '(Net Profit ÷ Revenue) × 100' },
+    { title: 'Ad Spend', value: `₹${adSpend.toLocaleString('en-IN', { maximumFractionDigits: 0 })}` },
+    { title: 'ROAS', value: `${roas.toFixed(2)}`, formula: metaRevenue > 0 ? 'Meta Attributed Revenue ÷ Ad Spend' : 'Total Revenue ÷ Ad Spend' },
+    { title: 'POAS', value: `${poas.toFixed(2)}`, formula: 'Net Profit ÷ Ad Spend' },
+    { title: 'Total Orders', value: totalOrders },
+    { title: 'Cancelled Orders', value: cancelledOrders },
+    { title: 'RTO Count', value: rtoCount },
+    { title: 'Net Profit Per Order', value: `₹${netProfitPerOrder.toFixed(0)}` },
+    { title: 'Shipping Cost', value: `₹${shippingCost.toLocaleString('en-IN', { maximumFractionDigits: 0 })}` },
+    { title: 'RTO Handling', value: `₹${rtoHandlingFees.toLocaleString('en-IN', { maximumFractionDigits: 0 })}` },
+    { title: 'Gateway Fees', value: `₹${paymentGatewayFees.toLocaleString('en-IN', { maximumFractionDigits: 0 })}` },
+    { title: 'Fixed Costs', value: `₹${(agencyFees + staffFees + officeRent + otherBusinessExpenses).toLocaleString('en-IN', { maximumFractionDigits: 0 })}` },
+    { title: 'RTO Revenue Lost', value: `₹${rtoRevenueLost.toLocaleString('en-IN', { maximumFractionDigits: 0 })}` },
+    { title: 'In-Transit Orders', value: inTransitCount },
+    { title: 'Expected Delivery', value: inTransitCount },
+    { title: 'Expected Revenue', value: `₹${(inTransitCount * (totalOrders > 0 ? revenue / totalOrders : 0)).toLocaleString('en-IN', { maximumFractionDigits: 0 })}` },
+    { title: 'Risk Level', value: riskValue, riskColor: riskLevel },
+    { title: 'Decision', value: decision, decisionColor: decisionColor }
+  ];
 }
 
+/**
+ * Calculates Marketing metrics (ROAS, CTR, Spend) from Meta Insights.
+ * @param {Array} metaInsights - meta ads data.
+ * @param {Array} orders - Shopify orders (for revenue calculation in ROAS).
+ * @returns {Array} Array of marketing metric cards.
+ */
 function calculateMarketingMetrics(metaInsights, orders) {
   const totalSpend = metaInsights.reduce((sum, insight) => sum + (insight.adSpend || 0), 0);
   const totalReach = metaInsights.reduce((sum, insight) => sum + (insight.reach || 0), 0);
   const totalClicks = metaInsights.reduce((sum, insight) => sum + (insight.linkClicks || 0), 0);
-  // Use totalPrice to match Shopify's total sales
+  // Use currentTotalPrice for Shopify's "Total Sales" (includes everything after adjustments)
+  // Calculate revenue using consistent formula: Net Sales + Shipping + Duties + Fees + Taxes
+  // Gross Sales = Subtotal + Discounts (Restored definition)
   const revenue = orders.reduce((sum, order) => {
-    return sum + parseFloat(order.totalPrice || order.subtotalPrice || 0);
+    const grossSales = parseFloat(order.currentSubtotalPrice || order.subtotalPrice || 0) + parseFloat(order.currentTotalDiscounts || order.totalDiscounts || 0);
+    const discounts = parseFloat(order.currentTotalDiscounts || order.totalDiscounts || 0);
+    const returns = parseFloat(order.totalRefunded || 0);
+
+    const netSales = grossSales - discounts - returns;
+
+    const shipping = parseFloat(order.totalShippingPrice || order.shippingLines?.[0]?.price || 0);
+    const taxes = parseFloat(order.currentTotalTax || order.totalTax || 0);
+    const duties = parseFloat(order.currentTotalDutiesSet?.shopMoney?.amount || order.totalDutiesSet?.shopMoney?.amount || 0);
+    const fees = parseFloat(order.currentTotalAdditionalFeesSet?.shopMoney?.amount || order.totalAdditionalFeesSet?.shopMoney?.amount || 0);
+
+    return sum + (netSales + shipping + taxes + duties + fees);
   }, 0);
+
+  // Calculate Meta ROAS (using Meta's attributed revenue from conversion tracking)
+  const metaRevenue = metaInsights.reduce((sum, i) => sum + (i.metaRevenue || 0), 0);
+  const metaROAS = totalSpend > 0 && metaRevenue > 0 ? metaRevenue / totalSpend : 0;
   
-  const roas = totalSpend > 0 ? revenue / totalSpend : 0;
+  // Blended ROAS (using total Shopify revenue - includes all channels)
+  const blendedROAS = totalSpend > 0 ? revenue / totalSpend : 0;
+  
+  // Use Meta ROAS if available (more accurate), otherwise use blended
+  const roas = metaRevenue > 0 ? metaROAS : blendedROAS;
   const ctr = totalReach > 0 ? (totalClicks / totalReach) * 100 : 0;
 
   return [
     { title: 'Total Spend', value: `₹${totalSpend.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`, formula: 'Total marketing spend' },
-    { title: 'ROAS', value: roas.toFixed(2), formula: 'Revenue / Marketing Spend' },
+    { title: 'ROAS', value: roas.toFixed(2), formula: metaRevenue > 0 ? 'Meta Attributed Revenue / Ad Spend' : 'Total Revenue / Ad Spend', subtitle: metaRevenue > 0 ? 'From Meta conversion tracking' : 'Blended (all channels)' },
     { title: 'Reach', value: totalReach.toLocaleString('en-IN'), formula: 'Total people reached' },
     { title: 'Link Clicks', value: totalClicks.toLocaleString('en-IN'), formula: 'Total link clicks' },
     { title: 'CTR', value: `${ctr.toFixed(2)}%`, formula: '(Link Clicks / Reach) × 100' }
   ];
 }
 
+/**
+ * Generates data for the Marketing Performance chart.
+ * Shows Spend vs Recall/Clicks over time.
+ * @param {Array} metaInsights - Meta ads data.
+ * @param {string} startDate - Start date.
+ * @param {string} endDate - End date.
+ * @returns {Array} Daily marketing performance data.
+ */
 function calculateMarketingChart(metaInsights, startDate, endDate) {
   if (!metaInsights || metaInsights.length === 0) {
     return [];
@@ -1811,11 +2061,11 @@ function calculateMarketingChart(metaInsights, startDate, endDate) {
 
   // Optimize: Use Map for O(1) lookups
   const insightsByDate = new Map();
-  
+
   for (const insight of metaInsights) {
     const date = insight.date;
     if (!date) continue;
-    
+
     const existing = insightsByDate.get(date);
     if (existing) {
       existing.spend += insight.adSpend || 0;
@@ -1850,7 +2100,7 @@ function calculateMarketingChart(metaInsights, startDate, endDate) {
           roas = parseFloat(overallROAS.toFixed(2));
         }
       }
-      
+
       return {
         name: new Date(item.date).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }),
         spend: Math.round(item.spend),
@@ -1864,6 +2114,13 @@ function calculateMarketingChart(metaInsights, startDate, endDate) {
   return data;
 }
 
+/**
+ * Calculates New vs Returning customer metrics over time.
+ * @param {Array} orders - Shopify orders.
+ * @param {string} startDate - Start date.
+ * @param {string} endDate - End date.
+ * @returns {Array} Daily customer type breakdown.
+ */
 function calculateCustomerTypeData(orders, startDate, endDate) {
   if (!orders || orders.length === 0) {
     console.log(`⚠️  No orders for customer type data`);
@@ -1873,27 +2130,27 @@ function calculateCustomerTypeData(orders, startDate, endDate) {
   // Optimize: Use Set for O(1) customer lookups and Map for dates
   const seenCustomers = new Set();
   const ordersByDate = new Map();
-  
+
   // Single pass - no sorting needed as we process chronologically
   for (const order of orders) {
     const date = order.createdAt?.split('T')[0];
     if (!date) continue;
-    
+
     // Extract customer ID
-    const customerId = order.customerId || 
-                      order.customer?.id || 
-                      order.orderData?.customer?.id ||
-                      order.orderData?.customer_id;
-    
+    const customerId = order.customerId ||
+      order.customer?.id ||
+      order.orderData?.customer?.id ||
+      order.orderData?.customer_id;
+
     const customerKey = customerId ? customerId.toString() : `guest_${order.orderId || order.orderData?.id}`;
-    
+
     // Get or create date entry
     let dateEntry = ordersByDate.get(date);
     if (!dateEntry) {
       dateEntry = { date, new: 0, returning: 0 };
       ordersByDate.set(date, dateEntry);
     }
-    
+
     // Check if customer is new or returning
     if (seenCustomers.has(customerKey)) {
       dateEntry.returning += 1;
@@ -1918,48 +2175,71 @@ function calculateCustomerTypeData(orders, startDate, endDate) {
   return data;
 }
 
-function calculateWebsiteMetrics(orders, customers, metaInsights, shiprocketShipments, onboardingData, businessExpenses) {
-  // Filter valid orders (exclude cancelled, refunded, voided)
-  const validOrders = orders.filter(order => {
-    const financialStatus = (order.financialStatus || '').toLowerCase();
-    return !(financialStatus === 'refunded' || financialStatus === 'voided' || financialStatus === 'cancelled');
-  });
-  
-  // 1. Total Customers - Unique customers from orders
+/**
+ * Calculates high-level website metrics like Total Customers, Orders Today.
+ * @param {Array} orders - Shopify orders.
+ * @param {Array} customers - Shopify customers.
+ * @param {Array} metaInsights - Meta data.
+ * @param {Array} shiprocketShipments - Shipping data.
+ * @param {object} onboardingData - Product costs.
+ * @param {object} businessExpenses - Fixed expenses.
+ * @returns {Array} Array of website metric cards.
+ */
+/**
+ * Calculates high-level website metrics like Total Customers, Orders Today.
+ * OPTIMIZED: Uses pre-processed data.
+ * @param {Array} validOrders - Pre-filtered valid Shopify orders.
+ * @param {Array} uniqueOrders - Deduplicated Shopify orders (for customer counts).
+ * @param {Map} productMap - Pre-computed product cost map.
+ * @param {Array} metaInsights - Meta data.
+ * @param {Array} shiprocketShipments - Shipping data.
+ * @param {object} businessExpenses - Fixed expenses.
+ * @returns {Array} Array of website metric cards.
+ */
+function calculateWebsiteMetrics(validOrders, uniqueOrders, productMap, metaInsights, shiprocketShipments, businessExpenses) {
+  // console.log(`📊 Financial Breakdown - Calculating from Shopify orders only...`);
+
+  // 1. Total Customers - Unique customers from ALL orders (including cancelled?)
+  // Originally used 'orders', now leveraging uniqueOrders
   const uniqueCustomers = new Set();
-  orders.forEach(order => {
+  uniqueOrders.forEach(order => {
     const customerId = order.customerId || order.customer?.id || order.orderData?.customer?.id;
     if (customerId) {
       uniqueCustomers.add(customerId.toString());
     }
   });
   const totalCustomers = uniqueCustomers.size;
-  
+
   // 2. Orders Today - Orders created today
   const today = new Date().toISOString().split('T')[0];
   const ordersToday = validOrders.filter(order => {
     const orderDate = order.createdAt?.split('T')[0];
     return orderDate === today;
   }).length;
-  
+
   // 3. Profit per Order - Calculate net profit per order
-  // Get product costs
-  const productMap = new Map();
-  if (onboardingData?.step3?.productCosts) {
-    onboardingData.step3.productCosts.forEach(p => {
-      if (p.productId) {
-        productMap.set(p.productId.toString(), parseFloat(p.cost) || 0);
-      }
-    });
-  }
-  
+  // Uses passed productMap
+
   // Calculate total revenue and costs
   let revenue = 0;
   let cogs = 0;
-  
+
   validOrders.forEach(order => {
-    revenue += parseFloat(order.totalPrice || order.subtotalPrice || 0);
-    
+    // Calculate revenue using consistent formula
+    // Gross Sales = Subtotal + Discounts (Standard definition)
+    const grossSales = parseFloat(order.currentSubtotalPrice || order.subtotalPrice || 0) + parseFloat(order.currentTotalDiscounts || order.totalDiscounts || 0);
+    const discounts = parseFloat(order.currentTotalDiscounts || order.totalDiscounts || 0);
+    const returns = parseFloat(order.totalRefunded || 0);
+
+    const netSales = grossSales - discounts - returns;
+
+    const shipping = parseFloat(order.totalShippingPrice || order.shippingLines?.[0]?.price || 0);
+    const taxes = parseFloat(order.currentTotalTax || order.totalTax || 0);
+    const duties = parseFloat(order.currentTotalDutiesSet?.shopMoney?.amount || order.totalDutiesSet?.shopMoney?.amount || 0);
+    const fees = parseFloat(order.currentTotalAdditionalFeesSet?.shopMoney?.amount || order.totalAdditionalFeesSet?.shopMoney?.amount || 0);
+
+    revenue += (netSales + shipping + taxes + duties + fees);
+
     (order.lineItems || []).forEach(item => {
       const productId = item.product_id?.toString();
       const unitCost = productMap.get(productId) || 0;
@@ -1967,9 +2247,9 @@ function calculateWebsiteMetrics(orders, customers, metaInsights, shiprocketShip
       cogs += unitCost * quantity;
     });
   });
-  
+
   const adSpend = metaInsights.reduce((sum, insight) => sum + (insight.adSpend || 0), 0);
-  
+
   // Shipping Cost - Get actual from Shiprocket (no estimates)
   let shippingCost = 0;
   if (shiprocketShipments && shiprocketShipments.length > 0) {
@@ -1977,11 +2257,11 @@ function calculateWebsiteMetrics(orders, customers, metaInsights, shiprocketShip
       return sum + parseFloat(s.totalCharges || s.shippingCharges || s.freight_charges || 0);
     }, 0);
   }
-  
+
   // Calculate Business Expenses
   const daysInPeriod = Math.ceil((new Date() - new Date(Date.now() - 30 * 24 * 60 * 60 * 1000)) / (1000 * 60 * 60 * 24));
   const monthlyMultiplier = daysInPeriod / 30;
-  
+
   const totalBusinessExpenses = (
     (businessExpenses.agencyFees || 0) +
     (businessExpenses.rtoHandlingFees || 0) +
@@ -1989,135 +2269,132 @@ function calculateWebsiteMetrics(orders, customers, metaInsights, shiprocketShip
     (businessExpenses.officeRent || 0) +
     (businessExpenses.otherExpenses || 0)
   ) * monthlyMultiplier + (revenue * ((businessExpenses.paymentGatewayFeePercent || 2.5) / 100));
-  
+
   const netProfit = revenue - (cogs + adSpend + shippingCost + totalBusinessExpenses);
   const profitPerOrder = validOrders.length > 0 ? netProfit / validOrders.length : 0;
-  
+
   // 4. Prepaid Orders - Orders with paid financial status
-  const prepaidOrders = validOrders.filter(o => 
+  const prepaidOrders = validOrders.filter(o =>
     (o.financialStatus || '').toLowerCase() === 'paid'
   ).length;
 
   return [
-    { 
-      title: 'Total Customers', 
-      value: totalCustomers.toLocaleString('en-IN'), 
-      formula: 'Unique customers from orders' 
+    {
+      title: 'Total Customers',
+      value: totalCustomers.toLocaleString('en-IN'),
+      formula: 'Unique customers from orders'
     },
-    { 
-      title: 'Orders Today', 
-      value: ordersToday.toLocaleString('en-IN'), 
-      formula: 'Orders placed today' 
+    {
+      title: 'Orders Today',
+      value: ordersToday.toLocaleString('en-IN'),
+      formula: 'Orders placed today'
     },
-    { 
-      title: 'Profit per Order', 
-      value: `₹${Math.round(profitPerOrder).toLocaleString('en-IN')}`, 
-      formula: 'Net Profit ÷ Total Orders' 
+    {
+      title: 'Profit per Order',
+      value: `₹${Math.round(profitPerOrder).toLocaleString('en-IN')}`,
+      formula: 'Net Profit ÷ Total Orders'
     },
-    { 
-      title: 'Prepaid Orders', 
-      value: prepaidOrders.toLocaleString('en-IN'), 
-      formula: 'Orders with paid status' 
+    {
+      title: 'Prepaid Orders',
+      value: prepaidOrders.toLocaleString('en-IN'),
+      formula: 'Orders with paid status'
     }
   ];
 }
 
-function calculateProductRankings(orders, products) {
-  const productSales = {};
-  
-  // Create a map of manufacturing costs (unit-level static value from database)
-  const manufacturingCostMap = {};
-  
-  console.log(`\n📦 PRODUCT RANKINGS - Manufacturing Cost Loading:`);
-  console.log(`   Total products available: ${products.length}`);
-  
-  products.forEach(product => {
-    if (product.productId && product.manufacturingCost) {
-      const cost = parseFloat(product.manufacturingCost) || 0;
-      manufacturingCostMap[product.productId.toString()] = cost;
-      console.log(`   ✅ Product ${product.productId} (${product.title}): Manufacturing Cost = ₹${cost}`);
-    } else {
-      console.log(`   ❌ Product ${product.productId || 'Unknown'}: No manufacturing cost (${product.manufacturingCost})`);
-    }
-  });
-  
-  console.log(`   📊 Manufacturing cost map size: ${Object.keys(manufacturingCostMap).length}`);
-  
-  orders.forEach(order => {
-    // Skip cancelled, refunded, or voided orders
-    const financialStatus = (order.financialStatus || '').toLowerCase();
-    if (financialStatus === 'refunded' || financialStatus === 'voided' || financialStatus === 'cancelled') {
-      return; // Skip this order
-    }
-    
-    (order.lineItems || []).forEach(item => {
-      const productId = item.product_id?.toString();
-      const unitCost = manufacturingCostMap[productId] || 0;
-      
-      if (!productSales[productId]) {
-        productSales[productId] = {
-          id: productId,
-          name: item.title || 'Unknown Product',
-          sales: 0,
-          total: 0,
-          unitManufacturingCost: unitCost
-        };
-        
-        if (unitCost > 0) {
-          console.log(`   ✅ Matched: ${item.title} (ID: ${productId}) - Unit Cost: ₹${unitCost}`);
-        } else {
-          console.log(`   ❌ No Cost: ${item.title} (ID: ${productId}) - Not found in manufacturing cost map`);
-        }
-      }
-      productSales[productId].sales += item.quantity;
-      productSales[productId].total += parseFloat(item.price || 0) * item.quantity;
-    });
-  });
+/**
+ * Calculates product profitability rankings (Best/Least Selling).
+ * @param {Array} orders - Shopify orders.
+ * @param {Array} products - Shopify products.
+ * @param {Array} shiprocketShipments - Shipping data (unused but passed for consistency).
+ * @param {object} onboardingData - Product costs.
+ * @returns {object} Object containing bestSelling and leastSelling product arrays.
+ */
+/**
+ * Calculates product profitability rankings (Best/Least Selling).
+ * OPTIMIZED: Uses pre-processed data.
+ * @param {Array} validOrders - Pre-filtered valid Shopify orders.
+ * @param {Map} productMap - Pre-computed product cost map.
+ * @returns {object} Object containing bestSelling and leastSelling product arrays.
+ */
+function calculateProductRankings(validOrders, productMap) {
+  try {
+    // console.log(`\n📦 PRODUCT PROFITABILITY CALCULATION STARTED`);
 
-  const sorted = Object.values(productSales).sort((a, b) => b.sales - a.sales);
-  
-  console.log(`\n📊 PRODUCT RANKINGS - Top 5 with COGS:`);
-  sorted.slice(0, 5).forEach((p, idx) => {
-    const cogs = p.unitManufacturingCost * p.sales;
-    const netProfit = p.total - cogs;
-    console.log(`   ${idx + 1}. ${p.name}: Sales=${p.sales}, Revenue=₹${p.total.toFixed(0)}, Unit Cost=₹${p.unitManufacturingCost}, COGS=₹${cogs.toFixed(0)}, Net Profit=₹${netProfit.toFixed(0)}`);
-  });
-  
-  return {
-    bestSelling: sorted.slice(0, 5).map(p => {
-      // COGS = Manufacturing Cost per Unit × Quantity Sold (transaction-level aggregated value)
-      const cogs = p.unitManufacturingCost * p.sales;
-      // Net Profit = Revenue - COGS
-      const netProfit = p.total - cogs;
-      
-      return {
-        ...p,
-        total: `₹${p.total.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`,
-        cogs: cogs,
-        netProfit: netProfit
-      };
-    }),
-    leastSelling: sorted.slice(-5).reverse().map(p => {
-      // COGS = Manufacturing Cost per Unit × Quantity Sold (transaction-level aggregated value)
-      const cogs = p.unitManufacturingCost * p.sales;
-      // Net Profit = Revenue - COGS
-      const netProfit = p.total - cogs;
-      
-      return {
-        ...p,
-        total: `₹${p.total.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`,
-        cogs: cogs,
-        netProfit: netProfit
-      };
-    })
-  };
+    const productSales = {};
+
+    validOrders.forEach(order => {
+      (order.lineItems || []).forEach(item => {
+        const productId = item.product_id?.toString();
+        const unitCost = productMap.get(productId) || 0;
+
+        if (!productSales[productId]) {
+          productSales[productId] = {
+            id: productId,
+            name: item.title || 'Unknown Product',
+            sales: 0,
+            total: 0,
+            unitCost: unitCost
+          };
+        }
+
+        productSales[productId].sales += item.quantity;
+        productSales[productId].total += parseFloat(item.price || 0) * item.quantity;
+      });
+    });
+
+    const sorted = Object.values(productSales).sort((a, b) => b.sales - a.sales);
+
+    // console.log(`   Total unique products found: ${sorted.length}`);
+
+    const result = {
+      bestSelling: sorted.slice(0, 10).map(p => {
+        const cogs = p.unitCost * p.sales;
+        const netProfit = p.total - cogs;
+
+        return {
+          ...p,
+          total: `₹${p.total.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`,
+          cogs: cogs,
+          netProfit: netProfit
+        };
+      }),
+      leastSelling: sorted.slice(-5).reverse().map(p => {
+        const cogs = p.unitCost * p.sales;
+        const netProfit = p.total - cogs;
+
+        return {
+          ...p,
+          total: `₹${p.total.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`,
+          cogs: cogs,
+          netProfit: netProfit
+        };
+      })
+    };
+
+    return result;
+
+  } catch (error) {
+    console.error(`❌ ERROR in calculateProductRankings:`, error);
+    return {
+      bestSelling: [],
+      leastSelling: []
+    };
+  }
 }
 
+/**
+ * Calculates shipping metrics (Delivered, RTO, In-Transit).
+ * Uses Shiprocket data if available, otherwise estimates from Shopify.
+ * @param {Array} shiprocketShipments - Shiprocket data.
+ * @param {Array} orders - Shopify orders (fallback).
+ * @returns {Array} Array of shipping metric cards.
+ */
 function calculateShippingMetrics(shiprocketShipments, orders) {
   // If we have Shiprocket data, use it; otherwise fall back to Shopify orders
   if (shiprocketShipments && shiprocketShipments.length > 0) {
     console.log(`📊 Calculating shipping metrics from ${shiprocketShipments.length} Shiprocket shipments`);
-    
+
     // Log all unique statuses for debugging
     const allStatuses = {};
     shiprocketShipments.forEach(s => {
@@ -2127,78 +2404,78 @@ function calculateShippingMetrics(shiprocketShipments, orders) {
       allStatuses[key] = (allStatuses[key] || 0) + 1;
     });
     console.log(`   All statuses:`, allStatuses);
-    
+
     // Get status - prefer shipmentStatus from Shipments API
     const getStatus = (s) => (s.shipmentStatus || s.status || '').toUpperCase().trim();
     const getStatusCode = (s) => parseInt(s.statusCode) || 0;
-    
+
     // Delivered = status "DELIVERED" or status code 6, 7, 8 (exclude RTO)
     const delivered = shiprocketShipments.filter(s => {
       const status = getStatus(s);
       const code = getStatusCode(s);
       // Same logic as shiprocket-dashboard.controller.js
       return (status === 'DELIVERED' || code === 6 || code === 7 || code === 8) &&
-             !status.includes('RTO');
+        !status.includes('RTO');
     }).length;
-    
+
     // In Transit = status contains "TRANSIT", "SHIPPED", "OUT FOR" or code 4, 5
     const inTransit = shiprocketShipments.filter(s => {
       const status = getStatus(s);
       const code = getStatusCode(s);
-      return (status === 'IN TRANSIT' || status === 'OUT FOR DELIVERY' || 
-              status === 'SHIPPED' || status === 'PICKED UP' ||
-              status.includes('TRANSIT') || status.includes('OUT FOR') ||
-              code === 4 || code === 5) &&
-             !status.includes('DELIVERED') && !status.includes('RTO');
+      return (status === 'IN TRANSIT' || status === 'OUT FOR DELIVERY' ||
+        status === 'SHIPPED' || status === 'PICKED UP' ||
+        status.includes('TRANSIT') || status.includes('OUT FOR') ||
+        code === 4 || code === 5) &&
+        !status.includes('DELIVERED') && !status.includes('RTO');
     }).length;
-    
+
     // RTO = status contains "RTO" or code 9
     const rto = shiprocketShipments.filter(s => {
       const status = getStatus(s);
       const code = getStatusCode(s);
       return status.includes('RTO') || code === 9;
     }).length;
-    
+
     // NDR = status contains "NDR" or "UNDELIVERED"
     const ndrPending = shiprocketShipments.filter(s => {
       const status = getStatus(s);
       return status === 'NDR' || status === 'UNDELIVERED' || status.includes('NDR');
     }).length;
-    
+
     // Pickup Pending = status "NEW", "READY TO SHIP", "PICKUP" or code 1, 2, 3
     const pickupPending = shiprocketShipments.filter(s => {
       const status = getStatus(s);
       const code = getStatusCode(s);
-      return status === 'NEW' || status === 'READY TO SHIP' || 
-             status === 'PICKUP SCHEDULED' || status === 'AWB ASSIGNED' ||
-             status.includes('PICKUP') || status.includes('READY') ||
-             code === 1 || code === 2 || code === 3;
+      return status === 'NEW' || status === 'READY TO SHIP' ||
+        status === 'PICKUP SCHEDULED' || status === 'AWB ASSIGNED' ||
+        status.includes('PICKUP') || status.includes('READY') ||
+        code === 1 || code === 2 || code === 3;
     }).length;
-    
+
     // Calculate total shipping cost (actual data only - no estimates)
-    let totalShippingCost = shiprocketShipments.reduce((sum, s) => 
+    let totalShippingCost = shiprocketShipments.reduce((sum, s) =>
       sum + (parseFloat(s.totalCharges || s.shippingCharges || s.freightCharges || s.freight_charges) || 0), 0
     );
-    
+
     // No estimates - use actual data only
     if (totalShippingCost === 0) {
       console.log(`⚠️  No shipping cost data available from Shiprocket`);
     }
-    
+
     const avgShippingCost = shiprocketShipments.length > 0 && totalShippingCost > 0
-      ? totalShippingCost / shiprocketShipments.length 
+      ? totalShippingCost / shiprocketShipments.length
       : 0;
 
     // Calculate additional metrics
     const totalShipments = shiprocketShipments.length;
     const deliveryRate = totalShipments > 0 ? (delivered / totalShipments) * 100 : 0;
     const rtoRate = totalShipments > 0 ? (rto / totalShipments) * 100 : 0;
-    
+
     // Count prepaid vs COD from Shiprocket data (not Shopify)
-    const prepaidOrders = shiprocketShipments.filter(s => 
+    const prepaidOrders = shiprocketShipments.filter(s =>
       (s.paymentMethod || '').toLowerCase() === 'prepaid'
     ).length;
-    const codOrders = shiprocketShipments.filter(s => 
+    const codOrders = shiprocketShipments.filter(s =>
       (s.paymentMethod || '').toLowerCase() === 'cod'
     ).length;
 
@@ -2238,14 +2515,14 @@ function calculateShippingMetrics(shiprocketShipments, orders) {
     // RTO, NDR, Pickup Pending require Shiprocket connection for actual data
     console.log(`⚠️  No Shiprocket data - RTO/NDR/Pickup require Shiprocket connection`);
     console.log(`   To get actual data: Go to Settings > Shiprocket > Reconnect with your credentials`);
-    
+
     const totalOrders = orders.length;
     const delivered = orders.filter(o => o.fulfillmentStatus === 'fulfilled').length;
     const pending = orders.filter(o => !o.fulfillmentStatus || o.fulfillmentStatus === 'pending' || o.fulfillmentStatus === 'partial').length;
-    
+
     const prepaidOrders = orders.filter(o => o.financialStatus === 'paid').length;
     const codOrders = totalOrders - prepaidOrders;
-    
+
     const deliveryRate = totalOrders > 0 ? (delivered / totalOrders) * 100 : 0;
 
     return [
@@ -2263,23 +2540,34 @@ function calculateShippingMetrics(shiprocketShipments, orders) {
   }
 }
 
-function calculateOrderTypeData(orders) {
+/**
+ * Calculates breakdown of orders by payment type (Prepaid vs COD).
+ * OPTIMIZED: Uses pre-processed valid orders.
+ * @param {Array} validOrders - Pre-filtered valid Shopify orders.
+ * @returns {Array} Pie chart data for order types.
+ */
+function calculateOrderTypeData(validOrders) {
   // If no orders, return empty array to avoid NaN in charts
-  if (!orders || orders.length === 0) {
+  if (!validOrders || validOrders.length === 0) {
     return [];
   }
-  
-  // Filter out cancelled, refunded, or voided orders
-  const validOrders = orders.filter(order => {
-    const financialStatus = (order.financialStatus || '').toLowerCase();
-    return !(financialStatus === 'refunded' || financialStatus === 'voided' || financialStatus === 'cancelled');
-  });
-  
-  if (validOrders.length === 0) {
-    return [];
-  }
-  
-  const prepaid = validOrders.filter(o => o.financialStatus === 'paid').length;
+
+  // Use passed validOrders directly (no re-filtering needed)
+
+  // Check payment method/gateway for more accurate Prepaid/COD classification
+  // Using simple financialStatus='paid' is often correct but strict gateway check is better
+  const prepaid = validOrders.filter(order => {
+    const gateway = (order.gateway || '').toLowerCase();
+    const paymentMethod = (order.paymentMethod || '').toLowerCase();
+
+    const isCod = gateway === 'cod' ||
+      gateway === 'cash_on_delivery' ||
+      paymentMethod === 'cod' ||
+      paymentMethod === 'cash_on_delivery';
+
+    return !isCod; // If not COD, it's prepaid
+  }).length;
+
   const cod = validOrders.length - prepaid;
 
   // Only include items with value > 0
@@ -2289,9 +2577,124 @@ function calculateOrderTypeData(orders) {
   ].filter(item => item.value > 0);
 }
 
-module.exports = {
-  getDashboardData
-};
+/**
+ * Calculates detailed financial breakdown for the main dashboard.
+ * OPTIMIZED: Uses pre-processed data.
+ * @param {Array} validOrders - Pre-filtered valid Shopify orders.
+ * @param {Map} productMap - Pre-computed product cost map.
+ * @param {Array} metaInsights - Meta ads data.
+ * @param {Array} shiprocketShipments - Shiprocket data.
+ * @param {object} businessExpenses - Fixed expenses.
+ * @returns {object} Breakdown object with revenue and cost components.
+ */
+function calculateFinancialBreakdown(validOrders, productMap, metaInsights, shiprocketShipments, businessExpenses) {
+
+  // console.log(`📊 Financial Breakdown - Calculating from pre-filtered orders...`);
+
+  let revenue = 0;
+  let cogs = 0;
+  let orderCount = 0;
+
+  // Calculate revenue and COGS from Shopify orders
+  validOrders.forEach(order => {
+    // Calculate revenue using consistent formula
+    // Gross Sales = Subtotal + Discounts (Standard definition)
+    const grossSales = parseFloat(order.currentSubtotalPrice || order.subtotalPrice || 0) + parseFloat(order.currentTotalDiscounts || order.totalDiscounts || 0);
+    const discounts = parseFloat(order.currentTotalDiscounts || order.totalDiscounts || 0);
+    const returns = parseFloat(order.totalRefunded || 0);
+    const netSales = grossSales - discounts - returns;
+
+    const shipping = parseFloat(order.totalShippingPrice || order.shippingLines?.[0]?.price || 0);
+    const taxes = parseFloat(order.currentTotalTax || order.totalTax || 0);
+    const duties = parseFloat(order.currentTotalDutiesSet?.shopMoney?.amount || order.totalDutiesSet?.shopMoney?.amount || 0);
+    const fees = parseFloat(order.currentTotalAdditionalFeesSet?.shopMoney?.amount || order.totalAdditionalFeesSet?.shopMoney?.amount || 0);
+
+    const orderRevenue = netSales + shipping + taxes + duties + fees;
+    revenue += orderRevenue;
+    orderCount++;
+
+    // Calculate COGS for this order
+    (order.lineItems || []).forEach(item => {
+      const productId = item.product_id?.toString();
+      const unitCost = productMap.get(productId) || 0;
+      const quantity = item.quantity || 0;
+      cogs += unitCost * quantity;
+    });
+  });
+
+  // Calculate prepaid revenue for payment gateway fees
+  const prepaidRevenue = validOrders.reduce((sum, order) => {
+    // Check if order is prepaid (not COD)
+    const gateway = (order.gateway || '').toLowerCase();
+    const paymentMethod = (order.paymentMethod || '').toLowerCase();
+
+    // Consider as prepaid if gateway is not COD or cash_on_delivery
+    const isPrepaid = gateway !== 'cod' &&
+      gateway !== 'cash_on_delivery' &&
+      paymentMethod !== 'cod' &&
+      paymentMethod !== 'cash_on_delivery';
+
+    if (isPrepaid) {
+      return sum + parseFloat(order.currentTotalPrice || order.totalPrice || 0);
+    }
+    return sum;
+  }, 0);
+
+  // console.log(`📊 Financial Breakdown - Shopify Orders Revenue: ₹${revenue}, Prepaid: ₹${prepaidRevenue} from ${orderCount} orders`);
+
+  // Ad Spend (A) = Total marketing spend
+  const adSpend = metaInsights.reduce((sum, insight) => sum + (insight.adSpend || 0), 0);
+
+  // Shipping Cost - Get actual from Shiprocket (no estimates)
+  let shippingCost = 0;
+  if (shiprocketShipments && shiprocketShipments.length > 0) {
+    shippingCost = shiprocketShipments.reduce((sum, s) => {
+      return sum + parseFloat(s.totalCharges || s.shippingCharges || s.freight_charges || 0);
+    }, 0);
+  }
+
+  // Calculate Business Expenses
+  const daysInPeriod = Math.ceil((new Date() - new Date(Date.now() - 30 * 24 * 60 * 60 * 1000)) / (1000 * 60 * 60 * 24));
+  const monthlyMultiplier = daysInPeriod / 30;
+
+  const rtoCount = shiprocketShipments.filter(s => {
+    const status = (s.shipmentStatus || s.status || '').toUpperCase();
+    const code = s.statusCode;
+    return status.includes('RTO') || code === 9;
+  }).length;
+
+  const totalRtoHandlingFees = rtoCount * (businessExpenses.rtoHandlingFees || 0);
+  const paymentGatewayFees = prepaidRevenue * ((businessExpenses.paymentGatewayFeePercent || 2.5) / 100);
+
+  const totalBusinessExpenses = ((businessExpenses.agencyFees || 0) * monthlyMultiplier) +
+    totalRtoHandlingFees +
+    ((businessExpenses.staffFees || 0) * monthlyMultiplier) +
+    ((businessExpenses.officeRent || 0) * monthlyMultiplier) +
+    ((businessExpenses.otherExpenses || 0) * monthlyMultiplier) +
+    paymentGatewayFees;
+
+  const totalCosts = cogs + adSpend + shippingCost + totalBusinessExpenses;
+  const netProfit = revenue - totalCosts;
+
+  // Breakdown for Pie Chart
+  const pieData = [
+    { name: 'Product Cost (COGS)', value: cogs, color: '#0d2923' },
+    { name: 'Marketing (Ad Spend)', value: adSpend, color: '#2d6a4f' },
+    { name: 'Shipping Cost', value: shippingCost, color: '#1a4037' },
+    { name: 'Business Expenses', value: totalBusinessExpenses, color: '#40916c' }
+  ].filter(item => item.value > 0);
+
+  return {
+    revenue,
+    totalCosts,
+    netProfit,
+    cogs,
+    adSpend,
+    shippingCost,
+    businessExpenses: totalBusinessExpenses,
+    pieData
+  };
+}
 
 /**
  * Get Shiprocket Dashboard Data
@@ -2300,14 +2703,14 @@ module.exports = {
  */
 async function getShiprocketDashboardData(req, res) {
   const startTime = Date.now();
-  
+
   try {
     const userId = req.user.userId;
     const { startDate, endDate } = req.query;
-    
+
     // Create cache key
     const cacheKey = `shiprocket-dashboard:${userId}:${startDate}:${endDate}`;
-    
+
     // Check cache first
     const cachedData = await getCachedDashboard(cacheKey);
     if (cachedData) {
@@ -2351,6 +2754,36 @@ async function getShiprocketDashboardData(req, res) {
     console.log(`   Shopify orders: ${shopifyOrders.length}`);
     console.log(`   Meta insights: ${metaInsights.length}`);
 
+    // OPTIMIZATION: Pre-process data once to avoid repeated loops
+    // 1. Create Product Cost Map
+    const productMap = new Map();
+    if (onboardingData?.step3?.productCosts) {
+      onboardingData.step3.productCosts.forEach(p => {
+        if (p.productId) productMap.set(p.productId.toString(), parseFloat(p.cost) || 0);
+      });
+    }
+    shopifyProducts.forEach(p => {
+      if (p.productId && !productMap.has(p.productId.toString())) {
+        productMap.set(p.productId.toString(), p.manufacturingCost || 0);
+      }
+    });
+
+    // 2. Deduplicate Shopify Orders
+    const uniqueOrdersMap = new Map();
+    shopifyOrders.forEach(o => {
+      const key = o.id ? o.id.toString() : (o.orderNumber ? o.orderNumber.toString() : null);
+      if (key) uniqueOrdersMap.set(key, o);
+    });
+    const uniqueOrders = Array.from(uniqueOrdersMap.values());
+
+    // 3. Filter Valid Orders (Strict Formula)
+    const validOrders = uniqueOrders.filter(order => {
+      const financialStatus = (order.financialStatus || '').toLowerCase();
+      return !(financialStatus === 'refunded' || financialStatus === 'voided' || financialStatus === 'cancelled');
+    });
+
+    console.log(`📊 Shiprocket Data Optimization: Pre-processed ${shopifyOrders.length} orders -> ${validOrders.length} valid`);
+
     // Calculate Shiprocket-specific metrics using API data
     const [
       summary,
@@ -2387,10 +2820,10 @@ async function getShiprocketDashboardData(req, res) {
 
     // Cache the data
     await setCachedDashboard(cacheKey, shiprocketDashboardData);
-    
+
     const duration = Date.now() - startTime;
     console.log(`✅ Shiprocket dashboard data compiled successfully in ${duration}ms\n`);
-    
+
     res.json(shiprocketDashboardData);
 
   } catch (error) {
@@ -2398,33 +2831,6 @@ async function getShiprocketDashboardData(req, res) {
     console.error(`❌ Shiprocket dashboard data error after ${duration}ms:`, error);
     res.status(500).json({
       error: 'Failed to fetch Shiprocket dashboard data',
-      message: error.message
-    });
-  }
-}
-async function getSyncStatus(req, res) {
-  try {
-    const userId = req.user.userId;
-    
-    const shopifyBackgroundSync = require('../services/shopify-background-sync.service');
-    const syncStatus = await shopifyBackgroundSync.getSyncStatus(userId);
-    
-    // Also check connection status
-    const shopifyConnection = await getShopifyConnection(userId);
-    
-    res.json({
-      syncStatus: syncStatus || {
-        status: 'idle',
-        message: 'No sync in progress'
-      },
-      initialSyncCompleted: shopifyConnection?.initialSyncCompleted || false,
-      lastSyncAt: shopifyConnection?.syncCompletedAt || null
-    });
-    
-  } catch (error) {
-    console.error('Get sync status error:', error);
-    res.status(500).json({
-      error: 'Failed to get sync status',
       message: error.message
     });
   }
@@ -2438,13 +2844,13 @@ async function getSyncStatus(req, res) {
 async function getSyncStatus(req, res) {
   try {
     const userId = req.user.userId;
-    
+
     const shopifyBackgroundSync = require('../services/shopify-background-sync.service');
     const syncStatus = await shopifyBackgroundSync.getSyncStatus(userId);
-    
+
     // Also check connection status
     const shopifyConnection = await getShopifyConnection(userId);
-    
+
     res.json({
       syncStatus: syncStatus || {
         status: 'idle',
@@ -2453,7 +2859,7 @@ async function getSyncStatus(req, res) {
       initialSyncCompleted: shopifyConnection?.initialSyncCompleted || false,
       lastSyncAt: shopifyConnection?.syncCompletedAt || null
     });
-    
+
   } catch (error) {
     console.error('Get sync status error:', error);
     res.status(500).json({
@@ -2471,12 +2877,12 @@ async function getSyncStatus(req, res) {
 async function syncShopifyOrders(req, res) {
   try {
     const userId = req.user.userId;
-    
+
     console.log(`\n🔄 Manual Shopify sync requested for user: ${userId}`);
-    
+
     // Get Shopify connection
     const shopifyConnection = await getShopifyConnection(userId);
-    
+
     if (!shopifyConnection || !shopifyConnection.accessToken) {
       return res.status(404).json({
         success: false,
@@ -2484,14 +2890,14 @@ async function syncShopifyOrders(req, res) {
         message: 'Please connect your Shopify store first'
       });
     }
-    
+
     const { shopUrl, accessToken } = shopifyConnection;
     console.log(`   Shop: ${shopUrl}`);
-    
+
     // Check if sync is already in progress
     const shopifyBackgroundSync = require('../services/shopify-background-sync.service');
     const currentStatus = await shopifyBackgroundSync.getSyncStatus(userId);
-    
+
     if (currentStatus && currentStatus.status === 'in_progress') {
       return res.json({
         success: true,
@@ -2499,10 +2905,10 @@ async function syncShopifyOrders(req, res) {
         status: currentStatus
       });
     }
-    
+
     // Start background sync (last 3 months)
     await shopifyBackgroundSync.startBackgroundSync(userId, shopUrl, accessToken);
-    
+
     res.json({
       success: true,
       message: 'Shopify sync started (last 3 months)',
@@ -2512,7 +2918,7 @@ async function syncShopifyOrders(req, res) {
         message: 'Starting Shopify sync...'
       }
     });
-    
+
   } catch (error) {
     console.error('Manual Shopify sync error:', error);
     res.status(500).json({
@@ -2526,5 +2932,6 @@ async function syncShopifyOrders(req, res) {
 module.exports = {
   getDashboardData,
   getSyncStatus,
-  syncShopifyOrders
+  syncShopifyOrders,
+  calculateShiprocketSummaryForChatbot: calculateShiprocketSummary
 };

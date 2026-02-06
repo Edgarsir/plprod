@@ -76,13 +76,36 @@ Run this command to test the controller:
 node test-dashboard-mock.js
 ```
 
-## Expected Data Flow
+## Expected Data Flow (with DynamoDB Caching)
+
+**New Cache-First Architecture (Feb 2026)**:
 
 1. **User connects Shiprocket** → Token saved to `shipping_connections` table
-2. **Dashboard loads** → Fetches orders from Shiprocket API using token
-3. **Orders processed** → Filters for delivered orders only
-4. **Metrics calculated** → Revenue, profit, delivery rate, etc.
-5. **Data displayed** → Charts and cards show the metrics
+2. **Dashboard loads** → System checks `shiprocket_shipments` DynamoDB table first
+3. **Cache check**:
+   - If **cached data exists and is fresh (< 1 hour)** → Return cached data immediately ⚡
+   - If **cache is stale (> 1 hour)** → Fetch from Shiprocket API, update cache
+   - If **no cache exists** → Fetch from Shiprocket API, save to cache
+4. **API call (if needed)** → Fetches data from Shiprocket Orders + Shipments APIs
+5. **Data saved** → Fresh data stored in `shiprocket_shipments` table with `syncedAt` timestamp
+6. **Metrics calculated** → Revenue, profit, delivery rate, etc.
+7. **Data displayed** → Charts and cards show the metrics
+
+### Benefits of DynamoDB Caching:
+- **Faster response times** - Cached data loads in ~50-200ms vs 2-5s for API calls
+- **Reduced Shiprocket API calls** - Only 1 API call per hour per user instead of every request
+- **Improved reliability** - If Shiprocket API is slow/down, stale cache is returned
+- **Cost savings** - Fewer API calls mean lower rate limit usage
+
+### Cache Tables:
+- `shiprocket_shipments` - Stores all shipment/order data (userId + shipmentId as keys)
+- `shiprocket_sync_meta` - Tracks sync metadata (last sync time, record count)
+
+### Forcing Fresh Data:
+To bypass cache and get fresh data, pass `forceRefresh=true` query parameter:
+```
+GET /api/dashboard?startDate=2025-01-01&endDate=2025-01-31&forceRefresh=true
+```
 
 ## Common Status Codes
 
@@ -108,3 +131,4 @@ The dashboard calculates revenue from **delivered orders only**:
 3. Verify Shiprocket connection in database
 4. Check if orders exist in the selected date range
 5. Ensure orders are marked as "delivered" in Shiprocket
+6. Check metadata.dataSource in API response to see if data came from cache or API

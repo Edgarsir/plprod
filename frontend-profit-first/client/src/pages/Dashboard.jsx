@@ -36,6 +36,9 @@ import {
   Tooltip,
   ResponsiveContainer,
   Sector,
+  CartesianGrid,
+  ReferenceLine,
+  Cell,
 } from "recharts";
 import DateRangeSelector from "../components/DateRangeSelector";
 import { PulseLoader } from "react-spinners";
@@ -78,8 +81,8 @@ const CustomTooltip = ({ active, payload, label }) => {
           {payload.map((p, i) => (
             <div key={i} className="flex items-center justify-between">
               <div className="flex items-center gap-2.5">
-                <div 
-                  className="w-1 h-6 rounded-full" 
+                <div
+                  className="w-1 h-6 rounded-full"
                   style={{ backgroundColor: p.color }}
                 ></div>
                 <span className="text-gray-400 text-sm">{p.name} :</span>
@@ -157,8 +160,6 @@ const Dashboard = () => {
   const [isLoading, setIsLoading] = useState(true);
   const [isLoadingShiprocket, setIsLoadingShiprocket] = useState(true);
   const [error, setError] = useState(null);
-  const [isSyncing, setIsSyncing] = useState(false);
-  const [syncStatus, setSyncStatus] = useState(null);
 
   const [dateRange, setDateRange] = useState(() => {
     // Set to last 30 days by default
@@ -170,51 +171,6 @@ const Dashboard = () => {
   const [showDateSelector, setShowDateSelector] = useState(false);
   const [productView, setProductView] = useState("best");
   const [activeIndex, setActiveIndex] = useState(null);
-
-  // Manual Shopify sync function
-  const handleSyncShopify = async () => {
-    try {
-      setIsSyncing(true);
-      setSyncStatus({ status: 'starting', message: 'Starting sync...' });
-      
-      const response = await axiosInstance.post('/data/sync-shopify');
-      
-      if (response.data.success) {
-        setSyncStatus(response.data.status);
-        
-        // Poll for sync status every 10 seconds
-        const pollInterval = setInterval(async () => {
-          try {
-            const statusResponse = await axiosInstance.get('/data/sync-status');
-            const status = statusResponse.data.syncStatus;
-            setSyncStatus(status);
-            
-            if (status.status === 'completed' || status.status === 'error') {
-              clearInterval(pollInterval);
-              setIsSyncing(false);
-              
-              if (status.status === 'completed') {
-                // Refresh dashboard data
-                window.location.reload();
-              }
-            }
-          } catch (err) {
-            console.error('Error polling sync status:', err);
-          }
-        }, 10000);
-        
-        // Stop polling after 10 minutes max
-        setTimeout(() => {
-          clearInterval(pollInterval);
-          setIsSyncing(false);
-        }, 600000);
-      }
-    } catch (err) {
-      console.error('Sync error:', err);
-      setSyncStatus({ status: 'error', message: err.response?.data?.message || 'Sync failed' });
-      setIsSyncing(false);
-    }
-  };
 
   // Fetch effect
   useEffect(() => {
@@ -241,7 +197,7 @@ const Dashboard = () => {
         });
 
         console.log('✅ Dashboard data received:', response.data);
-        
+
         // Check if sync is in progress
         if (response.data.syncInProgress) {
           console.log('🔄 Sync in progress:', response.data.syncStatus);
@@ -250,15 +206,15 @@ const Dashboard = () => {
             syncStatus: response.data.syncStatus,
             message: response.data.message
           });
-          
+
           // Poll for sync status every 30 seconds if sync is in progress
           setTimeout(() => {
             fetchDashboardData();
           }, 30000);
-          
+
           return;
         }
-        
+
         setDashboardData(response.data);
       } catch (err) {
         console.error('❌ Dashboard fetch error:', err);
@@ -326,44 +282,45 @@ const Dashboard = () => {
 
   // Merge Shopify and Shipping data
   const mergedDashboardData = useMemo(() => {
-    const findShopifyCard = (title) => summaryCards.find(c => c.title === title);
-    const findShippingCard = (title) => shiprocketData?.summary?.find(c => c.title === title);
-    const findShopifyShippingCard = (title) => shippingCards.find(c => c.title === title);
-    
+    const findShopifyCard = (title) => summaryCards.find(c => c?.title === title);
+    const findShippingCard = (title) => shiprocketData?.summary?.find(c => c?.title === title);
+    const findShopifyShippingCard = (title) => shippingCards.find(c => c?.title === title);
+    const findShippingMetric = (title) => dashboardData?.shipping?.find(c => c?.title === title);
+
     // Helper to calculate decision for POAS
     const getDecision = () => {
       const poasCard = findShopifyCard('POAS');
       if (!poasCard) return { text: 'Calculating...', color: 'text-gray-400' };
       const poasValue = parseFloat(String(poasCard.value).replace(/[^0-9.-]/g, ''));
       if (isNaN(poasValue)) return { text: 'No Data Available', color: 'text-gray-400' };
-      
+
       if (poasValue < 0) {
-        return { 
-          text: '🚨 STOP SCALING - Fix Ads First', 
+        return {
+          text: '🚨 STOP SCALING - Fix Ads First',
           color: 'text-red-500',
           subtitle: 'Losing money on every order'
         };
       } else if (poasValue >= 0 && poasValue < 0.5) {
-        return { 
-          text: '⚠️ DO NOT SCALE - Fix Ads First', 
+        return {
+          text: '⚠️ DO NOT SCALE - Fix Ads First',
           color: 'text-orange-500',
           subtitle: 'Barely profitable, fix costs'
         };
       } else if (poasValue >= 0.5 && poasValue < 1) {
-        return { 
-          text: '⚡ Scale Carefully', 
+        return {
+          text: '⚡ Scale Carefully',
           color: 'text-yellow-400',
           subtitle: 'Profitable but watch margins'
         };
       } else if (poasValue >= 1 && poasValue < 2) {
-        return { 
-          text: '✅ Scale with Confidence', 
+        return {
+          text: '✅ Scale with Confidence',
           color: 'text-green-400',
           subtitle: 'Good margins, scale safely'
         };
       } else {
-        return { 
-          text: '🚀 SCALE AGGRESSIVELY', 
+        return {
+          text: '🚀 SCALE AGGRESSIVELY',
           color: 'text-emerald-400',
           subtitle: 'Excellent margins, go big!'
         };
@@ -371,7 +328,7 @@ const Dashboard = () => {
     };
 
     const decision = getDecision();
-    
+
     // Helper to get risk level color
     const getRiskColor = (card) => {
       if (!card || !card.riskColor) return 'text-white';
@@ -384,53 +341,83 @@ const Dashboard = () => {
       return colorMap[card.riskColor] || 'text-white';
     };
 
+    // Helper to get COGS from Money Flow chart data (pieData)
+    const getCogsFromPieData = () => {
+      const cogsItem = pieData.find(item => item.name === 'Product Cost (COGS)');
+      if (cogsItem && cogsItem.value > 0) {
+        return {
+          title: 'COGS',
+          value: `₹${cogsItem.value.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`,
+          subtitle: 'From delivered orders',
+          formula: 'Cost of Goods Sold for delivered orders'
+        };
+      }
+      return { title: 'COGS', value: '--', subtitle: 'From delivered orders' };
+    };
+
     return [
-      // Money Funnel (Reality) - 4 cards
-      { section: 'Money Funnel (₹ Reality)', cards: [
-        { ...findShopifyCard('Revenue'), title: 'Revenue Generated', subtitle: 'What Shopify shows' },
-        { ...findShippingCard('Revenue'), title: 'Revenue Earned', subtitle: 'Only delivered orders' },
-        { ...findShopifyCard('Net Profit'), title: 'Money Kept', subtitle: 'After ALL expenses' },
-        { ...findShopifyCard('Net Profit Margin'), title: 'Profit Margin', subtitle: 'Healthy but fragile' }
-      ]},
-      
+      // Money Funnel (Reality) - 5 cards
+      {
+        section: 'Actual Money', cards: [
+          { ...(findShopifyCard('Revenue Generated') || {}), title: 'Revenue Generated', subtitle: 'What Shopify shows' },
+          { ...(findShippingCard('Revenue') || {}), title: 'Revenue Earned', subtitle: 'Only delivered orders' },
+          getCogsFromPieData(), // Get COGS directly from Money Flow chart data
+          { ...(findShopifyCard('Net Profit') || {}), title: 'Money Kept', subtitle: 'After ALL expenses' },
+          { ...(findShopifyCard('Net Profit Margin') || {}), title: 'Profit Margin', subtitle: 'Healthy but fragile' }
+        ]
+      },
+
       // Can I Scale Ads? - 4 cards
-      { section: 'Can I Scale Ads?', cards: [
-        { ...findShopifyCard('Ad Spend'), title: 'Ad Spend' },
-        { ...findShopifyCard('ROAS'), title: 'ROAS' },
-        { ...findShopifyCard('POAS'), title: 'POAS' },
-        { title: 'Decision', decision: decision.text, decisionColor: decision.color, subtitle: decision.subtitle }
-      ]},
-      
-      // Unit Economics (Delivered Orders) - 4 cards
-      { section: 'Unit Economics (Delivered Orders)', cards: [
-        { ...findShippingCard('Delivered Orders'), title: 'Delivered Orders' },
-        { ...findShopifyCard('AOV'), title: 'Average Order Value' },
-        { ...findShopifyCard('Net Profit Per Order'), title: 'Profit per Order' },
-        { ...findShippingCard('Shipping Charges'), title: 'Shipping per Order' }
-      ]},
-      
-      // Cost Leakage (What's Hurting) - 4 cards
-      { section: "Cost Leakage (What's Hurting)", cards: [
-        { ...findShopifyCard('Shipping Cost'), title: 'Shipping Spend' },
-        { ...findShopifyCard('RTO Handling'), title: 'RTO Handling' },
-        { ...findShopifyCard('Gateway Fees'), title: 'Gateway Fees' },
-        { ...findShopifyCard('Fixed Costs'), title: 'Fixed Costs' }
-      ]},
-      
+      {
+        section: 'Ads Performance', cards: [
+          { ...findShopifyCard('Ad Spend'), title: 'Ad Spend' },
+          { ...findShopifyCard('ROAS'), title: 'ROAS' },
+          { ...findShopifyCard('POAS'), title: 'POAS' },
+          { title: 'Decision', decision: decision.text, decisionColor: decision.color, subtitle: decision.subtitle }
+        ]
+      },
+
+      // Unit Economics (Delivered Orders) - 8 cards (merged with Shipment Breakdown)
+      {
+        section: 'Order Economics', cards: [
+          { ...findShopifyCard('Total Orders'), title: 'Total Orders' },
+          { ...findShippingCard('Delivered Orders'), title: 'Delivered Orders' },
+          { ...findShopifyCard('RTO Count'), title: 'RTO Count' },
+          { ...findShopifyCard('Cancelled Orders'), title: 'Cancelled Orders' },
+          { ...findShippingMetric('Prepaid Orders'), title: 'Prepaid Orders' },
+          { ...findShippingCard('AOV'), title: 'Average Order Value' },
+          { ...findShopifyCard('Net Profit Per Order'), title: 'Profit per Order' },
+          { ...findShippingCard('Shipping Per Order'), title: 'Shipping per Order' }
+        ]
+      },
+
+      // Cost Leakage (What's Hurting) - 5 cards
+      {
+        section: "Cost Leakage", cards: [
+          { ...findShopifyCard('Shipping Cost'), title: 'Shipping Spend' },
+          { ...findShopifyCard('RTO Handling'), title: 'RTO Handling' },
+          { ...findShopifyCard('Gateway Fees'), title: 'Gateway Fees' },
+          { ...findShopifyCard('Fixed Costs'), title: 'Fixed Costs' },
+          { ...findShopifyCard('RTO Revenue Lost'), title: 'RTO Revenue Lost' }
+        ]
+      },
+
       // Money at Risk (Pending) - 4 cards
-      { section: "Money at Risk (Pending)", cards: [
-        { ...findShopifyCard('In-Transit Orders'), title: 'In-Transit Orders' },
-        { ...findShopifyCard('Expected Delivery'), title: 'Expected Delivery' },
-        { ...findShopifyCard('Expected Revenue'), title: 'Expected Revenue' },
-        { 
-          ...findShopifyCard('Risk Level'), 
-          title: 'Risk Level',
-          decision: findShopifyCard('Risk Level')?.value,
-          decisionColor: getRiskColor(findShopifyCard('Risk Level'))
-        }
-      ]}
+      {
+        section: "Pending Outcome/Money", cards: [
+          { ...findShopifyCard('In-Transit Orders'), title: 'In-Transit Orders' },
+          { ...findShopifyCard('Expected Delivery'), title: 'Expected Delivery' },
+          { ...findShopifyCard('Expected Revenue'), title: 'Expected Revenue' },
+          {
+            ...findShopifyCard('Risk Level'),
+            title: 'Risk Level',
+            decision: findShopifyCard('Risk Level')?.value,
+            decisionColor: getRiskColor(findShopifyCard('Risk Level'))
+          }
+        ]
+      }
     ];
-  }, [summaryCards, shiprocketData, shippingCards]);
+  }, [summaryCards, shiprocketData, shippingCards, pieData]);
 
   // Debug logging
   useEffect(() => {
@@ -454,8 +441,8 @@ const Dashboard = () => {
 
   const handleApply = (range) => {
     setDateRange({
-      startDate: range.startDate,
-      endDate: range.endDate
+      startDate: new Date(range.startDate),
+      endDate: new Date(range.endDate)
     });
     setShowDateSelector(false);
   };
@@ -520,7 +507,7 @@ const Dashboard = () => {
       </div>
     );
   }
-  
+
   if (error) {
     return (
       <div className="flex justify-center items-center min-h-screen text-red-500 bg-[#0D1D1E]">
@@ -528,95 +515,36 @@ const Dashboard = () => {
       </div>
     );
   }
-  
-  // Show sync progress if data is being synced
-  if (dashboardData?.syncInProgress) {
-    const syncStatus = dashboardData.syncStatus || {};
+
+  // Show "No Connection" screen if Shopify is not connected
+  if (dashboardData?.noConnection) {
     return (
       <div className="flex flex-col items-center justify-center min-h-screen bg-[#0D1D1E] text-white">
         <div className="bg-[#161616] p-8 rounded-lg shadow-lg max-w-md w-full mx-4">
           <div className="text-center">
-            <div className="mb-4">
-              <PulseLoader size={12} color="#12EB8E" />
-            </div>
-            <h2 className="text-xl font-semibold mb-2">Syncing Your Data</h2>
-            <p className="text-gray-400 mb-4">
-              {syncStatus.message || 'We are fetching your Shopify data. This may take several minutes.'}
-            </p>
-            
-            {syncStatus.processedOrders > 0 && (
-              <div className="bg-[#0D1D1E] p-4 rounded-lg mb-4">
-                <div className="text-sm text-gray-300 mb-2">Progress:</div>
-                <div className="text-lg font-semibold text-green-400">
-                  {syncStatus.processedOrders} / {syncStatus.totalOrders || '?'} orders
-                </div>
-                {syncStatus.currentPage && (
-                  <div className="text-sm text-gray-400">
-                    Page {syncStatus.currentPage}
-                  </div>
-                )}
-              </div>
-            )}
-            
-            <div className="text-xs text-gray-500 mt-4">
-              <p>• Syncing in progress...</p>
-              <p>• You can safely close this page - sync will continue in background</p>
-            </div>
-          </div>
-        </div>
-      </div>
-    );
-  }
-  
-  // Show "Needs Sync" screen if no orders found
-  if (dashboardData?.needsSync) {
-    return (
-      <div className="flex flex-col items-center justify-center min-h-screen bg-[#0D1D1E] text-white">
-        <div className="bg-[#161616] p-8 rounded-lg shadow-lg max-w-md w-full mx-4">
-          <div className="text-center">
-            <div className="text-6xl mb-4">📦</div>
-            <h2 className="text-xl font-semibold mb-2">No Orders Found</h2>
+            <div className="text-6xl mb-4">🔗</div>
+            <h2 className="text-xl font-semibold mb-2">Connect Your Shopify Store</h2>
             <p className="text-gray-400 mb-6">
-              {dashboardData.message || 'Click the button below to sync your Shopify orders.'}
+              {dashboardData.message || 'Please connect your Shopify store to view dashboard data.'}
             </p>
-            
-            <button
-              onClick={handleSyncShopify}
-              disabled={isSyncing}
-              className={`px-6 py-3 rounded-lg text-lg font-medium ${
-                isSyncing 
-                  ? 'bg-gray-600 cursor-not-allowed' 
-                  : 'bg-green-600 hover:bg-green-700'
-              }`}
+
+            <a
+              href="/settings"
+              className="inline-block px-6 py-3 rounded-lg text-lg font-medium bg-green-600 hover:bg-green-700"
             >
-              {isSyncing ? (
-                <span className="flex items-center gap-2">
-                  <PulseLoader size={8} color="#fff" />
-                  Syncing...
-                </span>
-              ) : (
-                '🔄 Sync Shopify Orders (Last 3 Months)'
-              )}
-            </button>
-            
-            {syncStatus && (
-              <div className={`mt-4 text-sm px-3 py-2 rounded ${
-                syncStatus.status === 'error' ? 'bg-red-500/20 text-red-400' : 'bg-yellow-500/20 text-yellow-400'
-              }`}>
-                {syncStatus.message || syncStatus.status}
-              </div>
-            )}
-            
+              Go to Settings
+            </a>
+
             <div className="text-xs text-gray-500 mt-6">
-              <p>• This will fetch your last 3 months of orders</p>
-              <p>• Sync takes about 30 seconds per 250 orders</p>
+              <p>• Your Shopify data will be synced automatically after connection</p>
+              <p>• You can also connect Meta and Shiprocket for complete analytics</p>
             </div>
           </div>
         </div>
       </div>
     );
   }
-  
+
   if (!dashboardData) {
     return (
       <div className="flex justify-center items-center min-h-screen text-white bg-[#0D1D1E]">
@@ -628,42 +556,8 @@ const Dashboard = () => {
   return (
     <div className="px-12 py-6 text-white space-y-6 overflow-x-hidden bg-[#0D1D1E] min-h-screen">
       <div className="flex justify-between items-center">
-        <h2 className="text-2xl font-bold">Shopify Dashboard</h2>
+        <h2 className="text-5xl font-bold">Dashboard</h2>
         <div className="flex items-center gap-4 relative">
-          {/* Sync Shopify Orders Button */}
-          <button
-            onClick={handleSyncShopify}
-            disabled={isSyncing}
-            className={`px-4 py-2 rounded-md text-sm font-medium flex items-center gap-2 ${
-              isSyncing 
-                ? 'bg-gray-600 cursor-not-allowed' 
-                : 'bg-green-600 hover:bg-green-700'
-            }`}
-          >
-            {isSyncing ? (
-              <>
-                <PulseLoader size={8} color="#fff" />
-                <span>Syncing...</span>
-              </>
-            ) : (
-              <>
-                <span>🔄</span>
-                <span>Sync Shopify Orders</span>
-              </>
-            )}
-          </button>
-          
-          {/* Sync Status Display */}
-          {syncStatus && (
-            <div className={`text-xs px-2 py-1 rounded ${
-              syncStatus.status === 'completed' ? 'bg-green-500/20 text-green-400' :
-              syncStatus.status === 'error' ? 'bg-red-500/20 text-red-400' :
-              'bg-yellow-500/20 text-yellow-400'
-            }`}>
-              {syncStatus.message || syncStatus.status}
-            </div>
-          )}
-          
           <button
             onClick={() => setShowDateSelector(!showDateSelector)}
             className="px-3 py-1 rounded-md text-sm border bg-[#161616] border-gray-700"
@@ -678,23 +572,17 @@ const Dashboard = () => {
         </div>
       </div>
 
-      {/* Merged Dashboard Sections */}
-      {mergedDashboardData.map((section, idx) => (
+      {/* Merged Dashboard Sections */}      {mergedDashboardData.map((section, idx) => (
         <div key={idx}>
-          <h2 className="text-2xl font-bold pt-6">
-            {section.section.includes('Money Funnel') && '💰 '}
-            {section.section.includes('Scale Ads') && '☑️ '}
-            {section.section.includes('Unit Economics') && '🍪 '}
-            {section.section.includes('Cost Leakage') && '🔴 '}
-            {section.section.includes('Money at Risk') && '🟡 '}
+          <h2 className="text-2xl font-bold pt-6 mb-7">
             {section.section}
           </h2>
-          <div className="grid grid-cols-4 gap-4 w-full">
+          <div className={`grid ${section.cards.length === 8 ? 'grid-cols-4' : section.cards.length === 5 ? 'grid-cols-5' : 'grid-cols-4'} gap-4 w-full`}>
             {section.cards.map((card, cardIdx) => (
-              <Card 
-                key={cardIdx} 
-                title={card?.title || 'N/A'} 
-                value={card?.value} 
+              <Card
+                key={cardIdx}
+                title={card?.title || 'N/A'}
+                value={card?.value}
                 formula={card?.formula}
                 decision={card?.decision}
                 decisionColor={card?.decisionColor}
@@ -702,64 +590,204 @@ const Dashboard = () => {
               />
             ))}
           </div>
-          
-          {/* Product Profitability Table - Show after Unit Economics */}
-          {section.section.includes('Unit Economics') && (
-            <div className="mt-6">
-              <h2 className="text-2xl font-bold mb-4">🍀 Product Profitability</h2>
-              <div className="bg-[#161616] rounded-xl p-6">
-                <div className="flex items-center justify-between mb-4">
-                  <div className="space-x-2">
-                    {["best", "least"].map((type) => (
-                      <button
-                        key={type}
-                        onClick={() => setProductView(type)}
-                        className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors ${productView === type
-                            ? "bg-[#12EB8E] text-[#0D1D1E] font-bold"
-                            : "bg-[#0D1D1E] text-gray-400 hover:bg-[#1a2a2b]"
-                          }`}
-                      >
-                        {type === "best" ? "Best Selling" : "Least Selling"}
-                      </button>
-                    ))}
+
+          {/* Product Profitability Table - Show after Order Economics */}
+          {section.section.includes('Order Economics') && (
+            <>
+              <div className="mt-6">
+                <h2 className="text-2xl font-bold mb-4">Product Profitability</h2>
+                <div className="bg-[#161616] rounded-xl p-6">
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-white">
+                      <thead className="border-b border-gray-800">
+                        <tr className="text-gray-400 text-sm">
+                          <th className="py-3 px-4 font-medium">Product</th>
+                          <th className="py-3 px-4 font-medium text-center">Delivered Qty</th>
+                          <th className="py-3 px-4 font-medium text-right">Revenue</th>
+                          <th className="py-3 px-4 font-medium text-right">COGS</th>
+                          <th className="py-3 px-4 font-medium text-right">Product Profit</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {bestSelling.map(
+                          (product, idx) => (
+                            <tr
+                              key={product.id || idx}
+                              className="border-b border-gray-800 hover:bg-[#1a1a1a] transition-colors"
+                            >
+                              <td className="py-4 px-4 text-white">{product.name}</td>
+                              <td className="py-4 px-4 text-gray-300 text-center">{product.sales}</td>
+                              <td className="py-4 px-4 text-white text-right">{product.total}</td>
+                              <td className="py-4 px-4 text-gray-300 text-right">₹{(product.cogs || 0).toLocaleString('en-IN', { maximumFractionDigits: 0 })}</td>
+                              <td className="py-4 px-4 text-[#12EB8E] font-semibold text-right">₹{(product.netProfit || 0).toLocaleString('en-IN', { maximumFractionDigits: 0 })}</td>
+                            </tr>
+                          )
+                        )}
+                      </tbody>
+                    </table>
                   </div>
                 </div>
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left text-white">
-                    <thead className="border-b border-gray-800">
-                      <tr className="text-gray-400 text-sm">
-                        <th className="py-3 px-4 font-medium">Product</th>
-                        <th className="py-3 px-4 font-medium text-center">Delivered Qty</th>
-                        <th className="py-3 px-4 font-medium text-right">Revenue</th>
-                        <th className="py-3 px-4 font-medium text-right">COGS</th>
-                        <th className="py-3 px-4 font-medium text-right">Product Profit</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {(productView === "best" ? bestSelling : leastSelling).map(
-                        (product, idx) => (
-                          <tr
-                            key={product.id || idx}
-                            className="border-b border-gray-800 hover:bg-[#1a1a1a] transition-colors"
-                          >
-                            <td className="py-4 px-4 text-white">{product.name}</td>
-                            <td className="py-4 px-4 text-gray-300 text-center">{product.sales}</td>
-                            <td className="py-4 px-4 text-white text-right">{product.total}</td>
-                            <td className="py-4 px-4 text-gray-300 text-right">₹{(product.cogs || 0).toLocaleString('en-IN', { maximumFractionDigits: 0 })}</td>
-                            <td className="py-4 px-4 text-[#12EB8E] font-semibold text-right">₹{(product.netProfit || 0).toLocaleString('en-IN', { maximumFractionDigits: 0 })}</td>
-                          </tr>
-                        )
-                      )}
-                    </tbody>
-                  </table>
-                </div>
               </div>
-            </div>
+            </>
           )}
         </div>
       ))}
 
-      <div className="bg-[#00131C] rounded-2xl p-6">
+      {/* Daily Profit Status */}
+      <div className="bg-gradient-to-br from-[#1a1a1a] to-[#0a0a0a] rounded-2xl p-8 shadow-2xl border border-gray-800">
+        <div className="flex items-center justify-between mb-6">
+          <div>
+            <h3 className="text-2xl font-bold text-white mb-1 flex items-center gap-2">
+              Daily Profit Status
+            </h3>
+            <p className="text-sm text-gray-400">
+              Net Profit per Day • <span className="text-[#12EB8E]">Above ₹0 = profitable</span> • <span className="text-red-400">Below ₹0 = losing money</span>
+            </p>
+          </div>
+        </div>
+
+        <div className="h-96 w-full bg-[#0D1D1E] rounded-xl p-4 shadow-inner">
+          <ResponsiveContainer width="100%" height="100%">
+            <BarChart
+              data={performanceChartData}
+              margin={{ top: 30, right: 30, bottom: 30, left: 30 }}
+            >
+              <defs>
+                <linearGradient id="profitGradient" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stopColor="#12EB8E" stopOpacity={1} />
+                  <stop offset="100%" stopColor="#0A9F6E" stopOpacity={0.85} />
+                </linearGradient>
+                <linearGradient id="lossGradient" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stopColor="#EF4444" stopOpacity={0.9} />
+                  <stop offset="100%" stopColor="#DC2626" stopOpacity={0.75} />
+                </linearGradient>
+                <filter id="glow">
+                  <feGaussianBlur stdDeviation="3" result="coloredBlur" />
+                  <feMerge>
+                    <feMergeNode in="coloredBlur" />
+                    <feMergeNode in="SourceGraphic" />
+                  </feMerge>
+                </filter>
+                <filter id="shadow">
+                  <feDropShadow dx="0" dy="2" stdDeviation="3" floodOpacity="0.3" />
+                </filter>
+              </defs>
+
+              <CartesianGrid
+                strokeDasharray="3 3"
+                stroke="#1F2937"
+                vertical={false}
+                strokeOpacity={0.3}
+              />
+
+              <XAxis
+                dataKey="name"
+                stroke="#6B7280"
+                tick={{ fill: "#9CA3AF", fontSize: 13, fontWeight: 500 }}
+                tickLine={false}
+                axisLine={{ stroke: '#374151', strokeWidth: 1 }}
+                dy={10}
+              />
+
+              <YAxis
+                stroke="#6B7280"
+                tick={{ fill: "#9CA3AF", fontSize: 13, fontWeight: 500 }}
+                tickLine={false}
+                axisLine={{ stroke: '#374151', strokeWidth: 1 }}
+                dx={-10}
+                tickFormatter={(value) => {
+                  const absValue = Math.abs(value);
+                  if (absValue >= 1000) {
+                    return `₹${(value / 1000).toFixed(0)}k`;
+                  }
+                  return `₹${value}`;
+                }}
+              />
+
+              <Tooltip
+                cursor={{ fill: 'rgba(255, 255, 255, 0.05)' }}
+                contentStyle={{
+                  backgroundColor: '#1F2937',
+                  border: '1px solid #374151',
+                  borderRadius: '12px',
+                  padding: '12px 16px',
+                  boxShadow: '0 10px 25px rgba(0, 0, 0, 0.5)',
+                  color: '#fff'
+                }}
+                labelStyle={{
+                  color: '#D1D5DB',
+                  fontWeight: 600,
+                  marginBottom: '8px',
+                  fontSize: '14px'
+                }}
+                itemStyle={{
+                  color: '#fff',
+                  fontSize: '14px',
+                  fontWeight: 500
+                }}
+                formatter={(value, name) => {
+                  if (name === 'netProfit') {
+                    const formattedValue = `₹${value.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`;
+                    return [formattedValue, 'Net Profit'];
+                  }
+                  return [value, name];
+                }}
+              />
+
+              <ReferenceLine
+                y={0}
+                stroke="#6B7280"
+                strokeWidth={2}
+                strokeDasharray="5 5"
+                label={{
+                  value: 'Break Even',
+                  position: 'right',
+                  fill: '#9CA3AF',
+                  fontSize: 12,
+                  fontWeight: 600
+                }}
+              />
+
+              <Bar
+                dataKey="netProfit"
+                radius={[8, 8, 0, 0]}
+                maxBarSize={60}
+                filter="url(#shadow)"
+              >
+                {performanceChartData.map((entry, index) => (
+                  <Cell
+                    key={`cell-${index}`}
+                    fill={entry.netProfit >= 0 ? 'url(#profitGradient)' : 'url(#lossGradient)'}
+                    style={{
+                      filter: entry.netProfit >= 0 ? 'drop-shadow(0 0 8px rgba(18, 235, 142, 0.4))' : 'drop-shadow(0 0 8px rgba(239, 68, 68, 0.4))',
+                      transition: 'all 0.3s ease'
+                    }}
+                  />
+                ))}
+              </Bar>
+            </BarChart>
+          </ResponsiveContainer>
+        </div>
+
+        {/* Legend */}
+        {/* <div className="flex items-center justify-center gap-8 mt-6">
+          <div className="flex items-center gap-2">
+            <div className="w-4 h-4 rounded bg-gradient-to-b from-[#12EB8E] to-[#0A9F6E] shadow-lg"></div>
+            <span className="text-sm text-gray-300 font-medium">Profitable Day</span>
+          </div>
+          <div className="flex items-center gap-2">
+            <div className="w-4 h-4 rounded bg-gradient-to-b from-[#EF4444] to-[#DC2626] shadow-lg"></div>
+            <span className="text-sm text-gray-300 font-medium">Loss Day</span>
+          </div>
+          <div className="flex items-center gap-2">
+            <div className="w-8 h-0.5 bg-gray-500 border-dashed"></div>
+            <span className="text-sm text-gray-300 font-medium">Break Even Line</span>
+          </div>
+        </div>
+         */}
+      </div>
+
+      <div className="bg-[#00131C] rounded-2xl p-6" style={{ display: 'none' }}>
         <h3 className="text-xl font-bold text-white mb-4">Performance</h3>
         <div className="h-80 w-full">
           <ResponsiveContainer width="100%" height="100%">
@@ -843,233 +871,228 @@ const Dashboard = () => {
         </div>
       </div>
 
-      {/* Cost Breakdown - Two Column Layout */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        {/* Left: Main Cost Breakdown */}
-        <div className="bg-[#00131C] rounded-2xl p-6">
-          <h3 className="text-xl font-bold text-white mb-6">🛍️ Shopify Breakdown</h3>
-          <div className="flex items-center justify-center">
-            {pieData.length > 0 ? (
-              <AnimatedPieChart
-                data={pieData}
-                centerLabel="Revenue"
-                centerValue={`₹${revenueValue.toLocaleString("en-IN")}`}
-                size={450}
-              />
-            ) : (
-              <div className="flex items-center justify-center h-64 text-gray-400">
-                No breakdown data
+      {/* Cost Breakdown - Bar Chart like Daily Profit Status */}
+      <div className="grid grid-cols-1 gap-6">
+        {/* Main Cost Breakdown */}
+        {(() => {
+          // Calculate Net Profit value outside the chart
+          const netProfitCard = summaryCards.find(c => c.title === 'Net Profit');
+          const netProfitValue = netProfitCard?.value
+            ? parseFloat(String(netProfitCard.value).replace(/[^0-9.-]/g, ''))
+            : 0;
+
+          return (
+            <div className="bg-gradient-to-br from-[#1a1a1a] to-[#0a0a0a] rounded-2xl p-8 shadow-2xl border border-gray-800">
+              <div className="flex items-center justify-between mb-6">
+                <div>
+                  <h3 className="text-2xl font-bold text-white mb-1 flex items-center gap-2">
+                    Money Flow
+                  </h3>
+                  <p className="text-sm text-gray-400">
+                    Revenue distribution across expenses and profit
+                  </p>
+                </div>
+                {/* Revenue Display */}
+                <div className="bg-[#0D1D1E] rounded-xl px-6 py-4 border border-gray-700 shadow-lg">
+                  <div className="text-gray-400 text-xs mb-1 text-center">Total Revenue</div>
+                  <div className="text-2xl font-bold text-[#12EB8E] text-center">
+                    ₹{revenueValue.toLocaleString("en-IN")}
+                  </div>
+                </div>
               </div>
-            )}
-          </div>
-        </div>
 
-        {/* Right: Shiprocket Cost Breakdown */}
-        <div className="bg-[#00131C] rounded-2xl p-6">
-          <h3 className="text-xl font-bold text-white mb-6">📦 Shiprocket Breakdown</h3>
-          <div className="flex items-center justify-center">
-            {(() => {
-              if (!shiprocketData || !shiprocketData.summary) {
-                return (
-                  <div className="flex items-center justify-center h-64 text-gray-400">
-                    No Shiprocket data
+              <div className="bg-[#0D1D1E] rounded-xl p-4 shadow-inner">
+                <div className="h-96 w-full">
+                  {pieData.length > 0 ? (
+                    <ResponsiveContainer width="100%" height="100%">
+                      <BarChart
+                        data={[
+                          // Revenue as first bar (positive, green)
+                          { name: 'Revenue', value: revenueValue, color: '#12EB8E', isRevenue: true, isProfit: false },
+                          // All expenses as negative values (red)
+                          ...pieData.map(item => ({
+                            name: item.name,
+                            value: -item.value, // Make negative to show going down
+                            color: '#EF4444', // Red for all expenses
+                            isRevenue: false,
+                            isProfit: false
+                          })),
+                          // Money Kept (Net Profit) as LAST bar
+                          {
+                            name: 'Money Kept/Net Profit',
+                            value: netProfitValue,
+                            color: netProfitValue >= 0 ? '#12EB8E' : '#EF4444',
+                            isRevenue: false,
+                            isProfit: true
+                          }
+                        ]}
+                        margin={{ top: 30, right: 30, bottom: 30, left: 30 }}
+                      >
+                        <defs>
+                          <linearGradient id="revenueGradient" x1="0" y1="0" x2="0" y2="1">
+                            <stop offset="0%" stopColor="#12EB8E" stopOpacity={1} />
+                            <stop offset="100%" stopColor="#0A9F6E" stopOpacity={0.85} />
+                          </linearGradient>
+                          <linearGradient id="expenseGradient" x1="0" y1="0" x2="0" y2="1">
+                            <stop offset="0%" stopColor="#EF4444" stopOpacity={0.9} />
+                            <stop offset="100%" stopColor="#DC2626" stopOpacity={0.75} />
+                          </linearGradient>
+                          <filter id="shadow">
+                            <feDropShadow dx="0" dy="2" stdDeviation="3" floodOpacity="0.3" />
+                          </filter>
+                        </defs>
+
+                        <CartesianGrid
+                          strokeDasharray="3 3"
+                          stroke="#1F2937"
+                          vertical={false}
+                          strokeOpacity={0.3}
+                        />
+
+                        <XAxis
+                          dataKey="name"
+                          stroke="#6B7280"
+                          tick={{ fill: "#9CA3AF", fontSize: 12, fontWeight: 500 }}
+                          tickLine={false}
+                          axisLine={{ stroke: '#374151', strokeWidth: 1 }}
+                          dy={10}
+                          angle={-15}
+                          textAnchor="end"
+                          height={80}
+                        />
+
+                        <YAxis
+                          stroke="#6B7280"
+                          tick={{ fill: "#9CA3AF", fontSize: 13, fontWeight: 500 }}
+                          tickLine={false}
+                          axisLine={{ stroke: '#374151', strokeWidth: 1 }}
+                          dx={-10}
+                          tickFormatter={(value) => {
+                            const absValue = Math.abs(value);
+                            if (absValue >= 1000) {
+                              return `₹${(value / 1000).toFixed(0)}k`;
+                            }
+                            return `₹${value}`;
+                          }}
+                        />
+
+                        <Tooltip
+                          cursor={{ fill: 'rgba(255, 255, 255, 0.05)' }}
+                          contentStyle={{
+                            backgroundColor: '#1F2937',
+                            border: '1px solid #374151',
+                            borderRadius: '12px',
+                            padding: '12px 16px',
+                            boxShadow: '0 10px 25px rgba(0, 0, 0, 0.5)',
+                            color: '#fff'
+                          }}
+                          labelStyle={{
+                            color: '#D1D5DB',
+                            fontWeight: 600,
+                            marginBottom: '8px',
+                            fontSize: '14px'
+                          }}
+                          itemStyle={{
+                            color: '#fff',
+                            fontSize: '14px',
+                            fontWeight: 500
+                          }}
+                          formatter={(value, name) => {
+                            const absValue = Math.abs(value);
+                            return [`₹${absValue.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`, 'Amount'];
+                          }}
+                        />
+
+                        <ReferenceLine
+                          y={0}
+                          stroke="#6B7280"
+                          strokeWidth={2}
+                          strokeDasharray="5 5"
+                        />
+
+                        <Bar
+                          dataKey="value"
+                          radius={[8, 8, 0, 0]}
+                          maxBarSize={80}
+                          filter="url(#shadow)"
+                        >
+                          {[
+                            { name: 'Revenue', value: revenueValue, color: '#12EB8E', isRevenue: true, isProfit: false },
+                            ...pieData.map(item => ({
+                              name: item.name,
+                              value: -item.value,
+                              color: '#EF4444',
+                              isRevenue: false,
+                              isProfit: false
+                            })),
+                            {
+                              name: 'Money Kept/Net Profit',
+                              value: netProfitValue,
+                              color: netProfitValue >= 0 ? '#12EB8E' : '#EF4444',
+                              isRevenue: false,
+                              isProfit: true
+                            }
+                          ].map((entry, index) => (
+                            <Cell
+                              key={`cell-${index}`}
+                              fill={
+                                entry.isRevenue || (entry.isProfit && entry.value >= 0)
+                                  ? 'url(#revenueGradient)'
+                                  : 'url(#expenseGradient)'
+                              }
+                              style={{
+                                filter: entry.isRevenue || (entry.isProfit && entry.value >= 0)
+                                  ? 'drop-shadow(0 0 8px rgba(18, 235, 142, 0.4))'
+                                  : 'drop-shadow(0 0 8px rgba(239, 68, 68, 0.4))',
+                                transition: 'all 0.3s ease'
+                              }}
+                            />
+                          ))}
+                        </Bar>
+                      </BarChart>
+                    </ResponsiveContainer>
+                  ) : (
+                    <div className="flex items-center justify-center h-full text-gray-400">
+                      No breakdown data
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Legend */}
+              <div className="flex items-center justify-center gap-6 mt-6 flex-wrap">
+                {/* Revenue - Green */}
+                <div className="flex items-center gap-2">
+                  <div
+                    className="w-4 h-4 rounded shadow-lg"
+                    style={{ backgroundColor: '#12EB8E' }}
+                  ></div>
+                  <span className="text-sm text-gray-300 font-medium">Revenue</span>
+                </div>
+                {/* Money Kept - Green or Red based on value */}
+                <div className="flex items-center gap-2">
+                  <div
+                    className="w-4 h-4 rounded shadow-lg"
+                    style={{ backgroundColor: netProfitValue >= 0 ? '#12EB8E' : '#EF4444' }}
+                  ></div>
+                  <span className="text-sm text-gray-300 font-medium">Money Kept/Net Profit</span>
+                </div>
+                {/* Expenses - Red */}
+                {pieData.map((item, index) => (
+                  <div key={index} className="flex items-center gap-2">
+                    <div
+                      className="w-4 h-4 rounded shadow-lg"
+                      style={{ backgroundColor: '#EF4444' }}
+                    ></div>
+                    <span className="text-sm text-gray-300 font-medium">{item.name}</span>
                   </div>
-                );
-              }
-
-              const shiprocketSummary = shiprocketData.summary || [];
-              
-              // Extract values for pie chart
-              const findValue = (title) => {
-                const card = shiprocketSummary.find(c => c.title === title);
-                if (!card || card.value === '--') return 0;
-                const numValue = parseFloat(String(card.value).replace(/[^0-9.-]/g, ''));
-                return isNaN(numValue) ? 0 : Math.abs(numValue);
-              };
-
-              const revenue = findValue('Revenue');
-              const adSpend = findValue('Ad Spend');
-              const shippingCost = findValue('Shipping Cost');
-              const businessExpenses = findValue('Business Expenses');
-              const netProfit = findValue('Net Profit');
-
-              const shiprocketPieData = [
-                { name: 'Ad Spend', value: adSpend, color: '#2d6a4f' },
-                { name: 'Shipping Cost', value: shippingCost, color: '#1a4037' },
-                { name: 'Business Expenses', value: businessExpenses, color: '#0d2923' },
-                { name: 'Net Profit', value: Math.max(0, netProfit), color: '#40916c' },
-              ].filter(item => item.value > 0);
-
-              if (shiprocketPieData.length === 0) {
-                return (
-                  <div className="flex items-center justify-center h-64 text-gray-400">
-                    No cost data available
-                  </div>
-                );
-              }
-
-              return (
-                <AnimatedPieChart
-                  data={shiprocketPieData}
-                  centerLabel="Revenue"
-                  centerValue={`₹${revenue.toLocaleString("en-IN", { maximumFractionDigits: 0 })}`}
-                  size={450}
-                />
-              );
-            })()}
-          </div>
-        </div>
-      </div>
-
-      <div className="pb-6">
-        <h2 className="text-2xl font-bold mb-4 pt-6">📊 Business Insights</h2>
-        <div className="grid grid-cols-4 gap-4 w-full">
-          {websiteOverview.map(({ title, value, formula }) => (
-            <Card key={title} title={title} value={value} formula={formula} />
-          ))}
-        </div>
-
-        <div className="bg-[#161616] mt-10 rounded-xl p-6">
-          <div className="flex items-center justify-between mb-4">
-            <div className="space-x-2">
-              {["best", "least"].map((type) => (
-                <button
-                  key={type}
-                  onClick={() => setProductView(type)}
-                  className={`px-3 py-2 rounded-lg text-sm ${productView === type
-                      ? "bg-[#434343] text-white font-bold"
-                      : "bg-[#2a2a2a] text-gray-400"
-                    }`}
-                >
-                  {type === "best"
-                    ? "Best Selling Products"
-                    : "Least Selling Products"}
-                </button>
-              ))}
+                ))}
+              </div>
             </div>
-          </div>
-          <div className="max-h-[225px] overflow-y-auto pr-2 scrollbar-thin scrollbar-thumb-gray-600 scrollbar-track-gray-800">
-            <table className="w-full text-left text-white">
-              <thead className="border-b border-gray-700 sticky top-0 bg-[#161616]">
-                <tr className="text-gray-400 text-sm">
-                  <th className="py-2 px-2">NO.</th>
-                  <th className="py-2 px-2">Product Name</th>
-                  <th className="py-2 px-2">Orders</th>
-                  <th className="py-2 px-2">Total Sales</th>
-                  <th className="py-2 px-2">COGS</th>
-                  <th className="py-2 px-2">Net Profit</th>
-                </tr>
-              </thead>
-              <tbody>
-                {(productView === "best" ? bestSelling : leastSelling).map(
-                  (product, idx) => (
-                    <tr
-                      key={product.id || idx}
-                      className="border-b border-gray-800 text-sm"
-                    >
-                      <td className="py-3 px-2">{idx + 1}</td>
-                      <td className="py-3 px-2">{product.name}</td>
-                      <td className="py-3 px-2">{product.sales}</td>
-                      <td className="py-3 px-2">{product.total}</td>
-                      <td className="py-3 px-2">₹{(product.cogs || 0).toLocaleString('en-IN', { maximumFractionDigits: 0 })}</td>
-                      <td className="py-3 px-2">₹{(product.netProfit || 0).toLocaleString('en-IN', { maximumFractionDigits: 0 })}</td>
-                    </tr>
-                  )
-                )}
-              </tbody>
-            </table>
-          </div>
-        </div>
-
-        <div className="bg-[#00131C] rounded-2xl p-6 mt-6">
-          <h3 className="text-xl font-bold text-white mb-4">
-            Customer Type (New vs Returning)
-          </h3>
-          <div className="h-60 w-full">
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart
-                data={customerTypeByDay}
-                margin={{ top: 20, right: 20, bottom: 20, left: 0 }}
-              >
-                <XAxis
-                  dataKey="name"
-                  stroke="#4B5563"
-                  tick={{ fill: "#9CA3AF" }}
-                  tickLine={false}
-                  axisLine={false}
-                />
-                <YAxis
-                  stroke="#4B5563"
-                  tick={{ fill: "#9CA3AF" }}
-                  tickLine={false}
-                  axisLine={false}
-                />
-                <Tooltip
-                  formatter={(value, name) => {
-                    return [value, name === "newCustomers" ? "New" : "Returning"];
-                  }}
-                  contentStyle={{
-                    backgroundColor: "#161616",
-                    border: "1px solid #2e2e2e",
-                  }}
-                />
-                <Bar
-                  dataKey="newCustomers"
-                  stackId="a"
-                  name="New Customers"
-                  fill="#22c55e"
-                />
-                <Bar
-                  dataKey="returningCustomers"
-                  stackId="a"
-                  name="Returning Customers"
-                  fill="#6366F1"
-                />
-              </BarChart>
-            </ResponsiveContainer>
-          </div>
-        </div>
-
+          );
+        })()}
       </div>
 
-
-      <h2 className="text-2xl font-bold pt-6">Shipping</h2>
-      <div className="grid grid-cols-4 gap-4 w-full">
-        {shippingCards.map(({ title, value, formula }) => (
-          <Card key={title} title={title} value={value} formula={formula} />
-        ))}
-      </div>
-
-
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 mt-6">
-        <div className="bg-[#00131C] rounded-2xl p-6">
-          <h3 className="text-xl font-bold text-white mb-6">Order Type Breakdown</h3>
-          <div className="flex items-center justify-center">
-            {orderTypeData.length > 0 ? (
-              <AnimatedPieChart
-                data={orderTypeData}
-                centerLabel="Total Orders"
-                centerValue={orderTypeData.reduce((sum, item) => sum + item.value, 0).toLocaleString("en-IN")}
-                size={400}
-              />
-            ) : <div className="flex items-center justify-center h-full text-gray-400">No Order Data</div>}
-          </div>
-        </div>
-
-        <div className="bg-[#00131C] rounded-2xl p-6">
-          <h3 className="text-xl font-bold text-white mb-6">Shipment Status</h3>
-          <div className="flex items-center justify-center">
-            {shipmentStatusData.length > 0 ? (
-              <AnimatedPieChart
-                data={shipmentStatusData}
-                centerLabel="Total Shipments"
-                centerValue={shipmentStatusData.reduce((sum, item) => sum + item.value, 0).toLocaleString("en-IN")}
-                size={450}
-              />
-            ) : <div className="flex items-center justify-center h-full text-gray-400">No Status Data</div>}
-          </div>
-        </div>
-      </div>
 
     </div>
   );

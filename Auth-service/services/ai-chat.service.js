@@ -40,29 +40,77 @@ const fetchDashboardData = async (userId, startDate, endDate) => {
   try {
     console.log(`📊 Chatbot: Fetching dashboard data for ${userId} from ${startDate.toISOString().split('T')[0]} to ${endDate.toISOString().split('T')[0]}`);
     
-    // Import the dashboard controller functions
-    const { QueryCommand } = require('@aws-sdk/lib-dynamodb');
+    // Import dashboard controller to use EXACT same calculation logic
+    const dashboardController = require('../controllers/dashboard.controller');
     
     // Fetch all required data (same as dashboard controller)
-    const [shopifyOrders, shopifyProducts, metaInsights, shiprocketShipments, businessExpenses] = await Promise.all([
+    const [shopifyOrders, shopifyProducts, metaInsights, shiprocketShipments, onboardingData, businessExpenses] = await Promise.all([
       fetchShopifyOrders(userId, startDate, endDate),
       fetchShopifyProducts(userId),
       fetchMetaInsights(userId, startDate, endDate),
       fetchShiprocketShipments(userId, startDate, endDate),
-      fetchBusinessExpenses(userId, startDate, endDate)
+      fetchOnboardingData(userId),
+      fetchBusinessExpensesData(userId)
     ]);
     
     console.log(`📊 Chatbot Data Fetched: Orders=${shopifyOrders.length}, Products=${shopifyProducts.length}, Meta=${metaInsights.length}, Shiprocket=${shiprocketShipments.length}`);
+    console.log(`📊 Chatbot: Onboarding data exists: ${!!onboardingData}, Business expenses exist: ${!!businessExpenses}`);
     
-    // Calculate Shopify Dashboard metrics (same logic as dashboard controller)
-    const shopifyMetrics = calculateShopifyMetrics(shopifyOrders, shopifyProducts, metaInsights, shiprocketShipments, businessExpenses);
+    // Use dashboard controller's calculation functions directly
+    // This ensures 100% accuracy with what user sees on dashboard
+    const summary = await dashboardController.calculateShiprocketSummaryForChatbot(
+      shopifyOrders, 
+      shopifyProducts, 
+      metaInsights, 
+      shiprocketShipments, 
+      onboardingData, 
+      businessExpenses
+    );
     
-    // Calculate Shiprocket Dashboard metrics (same logic as dashboard controller)  
-    const shiprocketMetrics = calculateShiprocketMetrics(shiprocketShipments, metaInsights, businessExpenses);
+    console.log(`📊 Chatbot: Summary calculated, ${summary.length} cards returned`);
+    console.log(`📊 Chatbot: Sample cards:`, summary.slice(0, 5).map(c => `${c.title}: ${c.value}`));
+    
+    // Extract key metrics from summary cards
+    const findCard = (title) => summary.find(c => c.title === title);
     
     return {
-      shopify: shopifyMetrics,
-      shiprocket: shiprocketMetrics,
+      shopify: {
+        totalOrders: parseInt(findCard('Total Orders')?.value || '0'),
+        cancelledOrders: parseInt(findCard('Cancelled Orders')?.value || '0'),
+        revenue: parseFloat((findCard('Revenue')?.value || '₹0').replace(/[^0-9.-]/g, '')),
+        cogs: parseFloat((findCard('COGS')?.value || '₹0').replace(/[^0-9.-]/g, '')),
+        adSpend: parseFloat((findCard('Ad Spend')?.value || '₹0').replace(/[^0-9.-]/g, '')),
+        shippingCost: parseFloat((findCard('Shipping Cost')?.value || '₹0').replace(/[^0-9.-]/g, '')),
+        shippingPerOrder: parseFloat((findCard('Shipping Per Order')?.value || '₹0').replace(/[^0-9.-]/g, '')),
+        businessExpenses: parseFloat((findCard('Business Expenses')?.value || '₹0').replace(/[^0-9.-]/g, '')),
+        netProfit: parseFloat((findCard('Net Profit')?.value || '₹0').replace(/[^0-9.-]/g, '')),
+        grossProfit: parseFloat((findCard('Gross Profit')?.value || '₹0').replace(/[^0-9.-]/g, '')),
+        grossProfitMargin: parseFloat((findCard('Gross Profit Margin')?.value || '0%').replace(/[^0-9.-]/g, '')),
+        netProfitMargin: parseFloat((findCard('Net Profit Margin')?.value || '0%').replace(/[^0-9.-]/g, '')),
+        netProfitPerOrder: parseFloat((findCard('Net Profit Per Order')?.value || '₹0').replace(/[^0-9.-]/g, '')),
+        roas: parseFloat(findCard('ROAS')?.value || '0'),
+        poas: parseFloat(findCard('POAS')?.value || '0'),
+        aov: parseFloat((findCard('AOV')?.value || '₹0').replace(/[^0-9.-]/g, '')),
+        cpp: parseFloat((findCard('CPP')?.value || '₹0').replace(/[^0-9.-]/g, '')),
+        rtoCount: parseInt(findCard('RTO Count')?.value || '0'),
+        deliveredOrders: parseInt(findCard('Delivered Orders')?.value || '0')
+      },
+      shiprocket: {
+        revenue: parseFloat((findCard('Revenue')?.value || '₹0').replace(/[^0-9.-]/g, '')),
+        netProfit: parseFloat((findCard('Net Profit')?.value || '₹0').replace(/[^0-9.-]/g, '')),
+        netProfitMargin: parseFloat((findCard('Net Profit Margin')?.value || '0%').replace(/[^0-9.-]/g, '')),
+        netProfitPerOrder: parseFloat((findCard('Net Profit Per Order')?.value || '₹0').replace(/[^0-9.-]/g, '')),
+        adSpend: parseFloat((findCard('Ad Spend')?.value || '₹0').replace(/[^0-9.-]/g, '')),
+        businessExpenses: parseFloat((findCard('Business Expenses')?.value || '₹0').replace(/[^0-9.-]/g, '')),
+        shippingCharges: parseFloat((findCard('Shipping Cost')?.value || '₹0').replace(/[^0-9.-]/g, '')),
+        shippingPerOrder: parseFloat((findCard('Shipping Per Order')?.value || '₹0').replace(/[^0-9.-]/g, '')),
+        deliveredOrders: parseInt(findCard('Delivered Orders')?.value || '0'),
+        roas: parseFloat(findCard('ROAS')?.value || '0'),
+        aov: parseFloat((findCard('AOV')?.value || '₹0').replace(/[^0-9.-]/g, '')),
+        cpp: parseFloat((findCard('CPP')?.value || '₹0').replace(/[^0-9.-]/g, '')),
+        cogs: parseFloat((findCard('COGS')?.value || '₹0').replace(/[^0-9.-]/g, '')),
+        grossProfit: parseFloat((findCard('Gross Profit')?.value || '₹0').replace(/[^0-9.-]/g, ''))
+      },
       dateRange: {
         startDate: startDate.toISOString().split('T')[0],
         endDate: endDate.toISOString().split('T')[0]
@@ -81,6 +129,40 @@ const fetchDashboardData = async (userId, startDate, endDate) => {
     };
   }
 };
+
+// Helper function to fetch onboarding data
+async function fetchOnboardingData(userId) {
+  try {
+    const command = new QueryCommand({
+      TableName: process.env.ONBOARDING_TABLE || 'onboarding',
+      KeyConditionExpression: 'userId = :userId',
+      ExpressionAttributeValues: { ':userId': userId }
+    });
+    const result = await docClient.send(command);
+    console.log(`📋 Chatbot: Fetched ${(result.Items || []).length} onboarding records`);
+    return result.Items?.[0] || null;
+  } catch (error) {
+    console.error('❌ Chatbot: Error fetching onboarding data:', error.message);
+    return null;
+  }
+}
+
+// Helper function to fetch business expenses
+async function fetchBusinessExpensesData(userId) {
+  try {
+    const command = new QueryCommand({
+      TableName: process.env.BUSINESS_EXPENSES_TABLE || 'business_expenses',
+      KeyConditionExpression: 'userId = :userId',
+      ExpressionAttributeValues: { ':userId': userId }
+    });
+    const result = await docClient.send(command);
+    console.log(`💰 Chatbot: Fetched ${(result.Items || []).length} business expense records`);
+    return result.Items?.[0] || null;
+  } catch (error) {
+    console.error('❌ Chatbot: Error fetching business expenses:', error.message);
+    return null;
+  }
+}
 
 // Helper functions to fetch data (same as dashboard controller)
 async function fetchShopifyOrders(userId, startDate, endDate) {
@@ -941,48 +1023,67 @@ const processChatQuery = async (userId, query) => {
       dateRangeText = `Last 30 days (${monthStart.toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })} to ${now.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })})`;
     }
     
-    // Build comprehensive context with exact dashboard metrics
+    // Build comprehensive context with exact dashboard metrics (ONLY non-zero values)
     let contextParts = [];
     
-    // Shopify Dashboard Metrics
+    // Helper function to add metric only if non-zero
+    const addMetric = (label, value, isPercentage = false, isCurrency = true) => {
+      if (value === 0 || value === '0' || value === 0.00) return;
+      
+      let formattedValue;
+      if (isPercentage) {
+        formattedValue = `${value.toFixed(2)}%`;
+      } else if (isCurrency) {
+        formattedValue = `₹${value.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`;
+      } else {
+        formattedValue = value.toString();
+      }
+      
+      contextParts.push(`• ${label}: ${formattedValue}`);
+    };
+    
+    // Shopify Dashboard Metrics (only non-zero)
     const shopify = dashboardData.shopify;
     contextParts.push(`SHOPIFY DASHBOARD (${dateRangeText}):`);
-    contextParts.push(`• Total Orders: ${shopify.totalOrders}`);
-    contextParts.push(`• Revenue: ₹${shopify.revenue.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
-    contextParts.push(`• COGS: ₹${shopify.cogs.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
-    contextParts.push(`• Ad Spend: ₹${shopify.adSpend.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
-    contextParts.push(`• Shipping Cost: ₹${shopify.shippingCost.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
-    contextParts.push(`• Shipping Per Order: ₹${shopify.shippingPerOrder.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
-    contextParts.push(`• Business Expenses: ₹${shopify.businessExpenses.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
-    contextParts.push(`• Net Profit: ₹${shopify.netProfit.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
-    contextParts.push(`• Gross Profit: ₹${shopify.grossProfit.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
-    contextParts.push(`• Gross Profit Margin: ${shopify.grossProfitMargin.toFixed(2)}%`);
-    contextParts.push(`• Net Profit Margin: ${shopify.netProfitMargin.toFixed(2)}%`);
-    contextParts.push(`• Net Profit Per Order: ₹${shopify.netProfitPerOrder.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
-    contextParts.push(`• ROAS: ${shopify.roas.toFixed(2)}`);
-    contextParts.push(`• POAS: ${shopify.poas.toFixed(2)}`);
-    contextParts.push(`• AOV: ₹${shopify.aov.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
-    contextParts.push(`• CPP: ₹${shopify.cpp.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
+    addMetric('Total Orders', shopify.totalOrders, false, false);
+    if (shopify.cancelledOrders > 0) addMetric('Cancelled Orders', shopify.cancelledOrders, false, false);
+    if (shopify.rtoCount > 0) addMetric('RTO Count', shopify.rtoCount, false, false);
+    addMetric('Revenue', shopify.revenue);
+    if (shopify.cogs > 0) addMetric('COGS', shopify.cogs);
+    if (shopify.adSpend > 0) addMetric('Ad Spend', shopify.adSpend);
+    if (shopify.shippingCost > 0) addMetric('Shipping Cost', shopify.shippingCost);
+    if (shopify.shippingPerOrder > 0) addMetric('Shipping Per Order', shopify.shippingPerOrder);
+    if (shopify.businessExpenses > 0) addMetric('Business Expenses', shopify.businessExpenses);
+    addMetric('Net Profit', shopify.netProfit);
+    if (shopify.grossProfit > 0) addMetric('Gross Profit', shopify.grossProfit);
+    if (shopify.grossProfitMargin > 0) addMetric('Gross Profit Margin', shopify.grossProfitMargin, true);
+    if (shopify.netProfitMargin !== 0) addMetric('Net Profit Margin', shopify.netProfitMargin, true);
+    if (shopify.netProfitPerOrder !== 0) addMetric('Net Profit Per Order', shopify.netProfitPerOrder);
+    if (shopify.roas > 0) addMetric('ROAS', shopify.roas, false, false);
+    if (shopify.poas !== 0) addMetric('POAS', shopify.poas, false, false);
+    addMetric('AOV', shopify.aov);
+    if (shopify.cpp > 0) addMetric('CPP', shopify.cpp);
+    if (shopify.deliveredOrders > 0) addMetric('Delivered Orders', shopify.deliveredOrders, false, false);
     
     contextParts.push(''); // Empty line
     
-    // Shiprocket Dashboard Metrics
+    // Shiprocket Dashboard Metrics (only non-zero)
     const shiprocket = dashboardData.shiprocket;
     contextParts.push(`SHIPPING DASHBOARD (${dateRangeText}):`);
-    contextParts.push(`• Revenue: ₹${shiprocket.revenue.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
-    contextParts.push(`• Net Profit: ₹${shiprocket.netProfit.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
-    contextParts.push(`• Net Profit Margin: ${shiprocket.netProfitMargin.toFixed(2)}%`);
-    contextParts.push(`• Net Profit Per Order: ₹${shiprocket.netProfitPerOrder.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
-    contextParts.push(`• Ad Spend: ₹${shiprocket.adSpend.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
-    contextParts.push(`• Business Expenses: ₹${shiprocket.businessExpenses.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
-    contextParts.push(`• Shipping Charges: ₹${shiprocket.shippingCharges.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
-    contextParts.push(`• Shipping Per Order: ₹${shiprocket.shippingPerOrder.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
-    contextParts.push(`• Delivered Orders: ${shiprocket.deliveredOrders}`);
-    contextParts.push(`• ROAS: ${shiprocket.roas.toFixed(2)}`);
-    contextParts.push(`• AOV: ₹${shiprocket.aov.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
-    contextParts.push(`• CPP: ₹${shiprocket.cpp.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
-    contextParts.push(`• COGS: ${shiprocket.cogs === 0 ? '--' : '₹' + shiprocket.cogs.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
-    contextParts.push(`• Gross Profit: ${shiprocket.grossProfit === 0 ? '--' : '₹' + shiprocket.grossProfit.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
+    addMetric('Revenue', shiprocket.revenue);
+    addMetric('Net Profit', shiprocket.netProfit);
+    if (shiprocket.netProfitMargin !== 0) addMetric('Net Profit Margin', shiprocket.netProfitMargin, true);
+    if (shiprocket.netProfitPerOrder !== 0) addMetric('Net Profit Per Order', shiprocket.netProfitPerOrder);
+    if (shiprocket.adSpend > 0) addMetric('Ad Spend', shiprocket.adSpend);
+    if (shiprocket.businessExpenses > 0) addMetric('Business Expenses', shiprocket.businessExpenses);
+    if (shiprocket.shippingCharges > 0) addMetric('Shipping Charges', shiprocket.shippingCharges);
+    if (shiprocket.shippingPerOrder > 0) addMetric('Shipping Per Order', shiprocket.shippingPerOrder);
+    addMetric('Delivered Orders', shiprocket.deliveredOrders, false, false);
+    if (shiprocket.roas > 0) addMetric('ROAS', shiprocket.roas, false, false);
+    addMetric('AOV', shiprocket.aov);
+    if (shiprocket.cpp > 0) addMetric('CPP', shiprocket.cpp);
+    if (shiprocket.cogs > 0) addMetric('COGS', shiprocket.cogs);
+    if (shiprocket.grossProfit > 0) addMetric('Gross Profit', shiprocket.grossProfit);
 
     const context = contextParts.join('\n');
 
@@ -1012,7 +1113,11 @@ ${context}
 
 USER QUESTION: ${query}
 
-Instructions:
+CRITICAL INSTRUCTIONS:
+- ONLY mention metrics that are provided in the data above
+- DO NOT mention or discuss any metric that shows ₹0, 0, or 0.00%
+- DO NOT say things like "COGS is ₹0" or "Ad Spend is ₹0" - simply don't mention them at all
+- Focus on the metrics that have actual values
 - Use exact numbers from the dashboard data above
 - Format currency as ₹X,XXX (Indian format)
 - Provide insights and comparisons when relevant
